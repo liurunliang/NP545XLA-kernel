@@ -1,6 +1,6 @@
 # 在持久化 Debian U 盘上试验内置设备
 
-启动菜单的前三项仍是诊断系统，第四项使用已验收的原 Debian 设备树。第五项使用单独的日用设备树，实机默认选它。两个 Debian 入口共用同一份根文件系统、系统账户、内核和 initramfs，均关闭内置 UFS。更新日用设备树后，菜单末尾的 **previous daily device tree** 可启动前一版日用配置。第四项始终提供原 Debian 设备树。
+启动菜单的前三项是诊断系统，第四项使用已验收的原 Debian 设备树。第五项 **Debian 13 - daily desktop (Samsung)** 使用单独的日用设备树，可手动选择以回退。当前 SanDisk 的默认项是 **Debian 13 - Adreno unified DRM trial (Samsung)**。这些 Debian 入口共用 USB 根文件系统和系统账户，均关闭内置 UFS。更新日用设备树后，菜单中的 **previous daily device tree** 可启动前一版日用配置。
 
 ## 生成设备树与菜单
 
@@ -41,6 +41,31 @@ sudo bash install-daily-boot.sh manifest.txt daily.dtb BOOTAA64.EFI
 安装脚本根据当前根分区的 UUID 和 USB 总线识别同盘的 EFI 分区，逐份检查原始载荷。首次执行保存旧启动器为 `/EFI/BOOT/BOOTAA64.EFI.baseline`，写后比对新增的 DTB 与 EFI 程序。在 Mac 的 ARM64 UEFI QEMU 上已对一次性可写副本执行两次安装，再冷启动原 Debian 的 QEMU 入口，通过同一 SSH 主机公钥连接并确认 USB ext4 仍可写。
 
 如需完整恢复旧菜单，可在第四项 Debian 中重新核对 USB 根与同盘 EFI 分区，并用保留的 `BOOTAA64.EFI.baseline` 替换该分区上的 `BOOTAA64.EFI`。原始整盘镜像则保存在 Mac。
+
+### Adreno 统一 DRM 试验入口
+
+这个可选菜单项让内置屏幕与 GPU 共用一个 DRM 设备，供 Xorg 的 modesetting 驱动在内屏使用 Glamor 加速。它复用当前日用 DT、内核和 USB 根盘，额外载入一个 initramfs 补充包。补充包中的独立 PID 1 在加载 MSM 之前校验三份固件，然后传入 `separate_gpu_kms=0`。只读检查根分区时，它还会验证切换到 Debian 后同一路径有相同的固件。固件路径为 `/var/lib/np545xla-adreno/firmware`。[Linux v7.0 的 MSM 设备模式](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/msm/msm_drv.c)
+
+用已验证来源的 Debian SQE、GMU 目录和三星原厂驱动包中的签名 ZAP 文件在 ARM64 Debian 中生成试验包。检查 `daily.dtb` 是当前 U 盘已启动并验收的版本。在三星上执行后两条命令，将固件保存在持久目录，并安装试验菜单。
+
+```sh
+work=/var/tmp/np545xla-diag
+src/build-adreno-msm.sh "$work/linux-7.0" "$work/obj" "$work/artifacts" msm-v2
+src/build-adreno-boot.sh --msm-module msm-v2 manifest.txt debian-firmware qcdxkmsuc8180.mbn unified-trial-v2
+# 在三星 USB Debian 上使用以上固件、unified-trial-v2、清单和当前的 daily.dtb。
+sudo bash install-adreno-firmware.sh debian-firmware qcdxkmsuc8180.mbn
+sudo bash install-daily-boot.sh --adreno unified-trial-v2 manifest.txt daily.dtb
+```
+
+使用修复版 MSM 模块构建菜单后，GRUB 在三星上倒计时 5 秒，自动选择 **Debian 13 - Adreno unified DRM trial (Samsung)**。启动后可用 `sudo cat /sys/module/msm/parameters/separate_gpu_kms` 核对结果为 `N`。要回退，在 GRUB 倒计时期间用方向键选择 **Debian 13 - daily desktop (Samsung)** 并按回车。该入口使用 `separate_gpu_kms=1`。若只构建基础日用菜单，或打包未带修复模块的早期试验版本，默认项仍为原日用入口。首次安装 Adreno 菜单前的启动器保存在同一 USB EFI 分区的 `/EFI/BOOT/BOOTAA64.EFI.pre-adreno`。
+
+2026-11-05 在 SanDisk 上更新默认项后，重新只读挂载 EFI 分区并核对全部 13 个文件，唯一变化是 `EFI/BOOT/BOOTAA64.EFI`，SHA-256 为 `5b426aac339ed2e6bf36b338e9734e7067f11ec41a2d514a5b39f5bdc728faad`。同一 EFI 在模拟三星产品名的 QEMU 中，经无人操作倒计时进入 `adreno-unified`，手选回退进入 `daily`。这两次检查覆盖 GRUB 的菜单选择。两个入口在三星上的启动验收早于本次菜单调整。
+
+首次使用原始 Linux 7.0 模块启动统一 DRM 后，三星在约 49 秒出现 GMU 调频请求超时，随后两次触发 watchdog 和 Xorg 提交队列恢复。Surface Pro X 上的同款 A680 已复现这一顺序。上游作者定位到内核重构遗漏了 A680 的四个 GBIF 服务质量寄存器。第二版补充包回移这项修复，并将 A680 的片上 GMEM 基址及用户态查询值同步设为零。后者针对同一 GPU 在 Vulkan 中出现的纹理损坏。[上游 GBIF 修复](https://lore.kernel.org/dri-devel/20261103011358.65398-2-val@packett.cool/) · [上游 GMEM 修复与实测](https://lore.kernel.org/dri-devel/20261103011358.65398-3-val@packett.cool/)
+
+第二版在补充包中覆盖 `lib/modules/7.0.0/kernel/drivers/gpu/drm/msm/msm.ko`。它对照原始模块检查 vermagic、依赖、别名与导入符号。实机启动后可执行 `sudo od -An -tx1 -j16 -N20 /sys/module/msm/notes/.note.gnu.build-id`，将 20 字节与本次构建输出 `msm-v2/build-id.txt` 比较。原日用回退入口加载原始模块。QEMU 已通过 USB 冷启动验证第二版叠加包的校验、根盘 SSH 登录及原 Debian 入口的回退。三星实机已核对运行模块的构建 ID，并用 FD680 完成 100 秒 X11 连续绘图，期间新增 GPU 故障为零。[内屏与图形协议实测](debian-graphics.md)
+
+三星 DSDT 按 `SOID=0x194`、`SIDV=0x20001`、`SIDT=3` 为 Windows 选择 GPU 表 P003，活动频率为 156、235、315、392、530、595、625、670、718 MHz。Linux v7.0 原 DT 提供 177、256、315、405、461、500、514 MHz。第一版实机的 `simple_ondemand` 在 177、405 与 514 MHz 之间记录到 178 次转换。第二版沿用这个策略与频率表，以便检验驱动修复。两套表共同列出的 315 MHz 可在后续诊断中用作固定频率对照。[三星 DSDT](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L85690) · [Linux v7.0 设备树](https://github.com/torvalds/linux/blob/v7.0/arch/arm64/boot/dts/qcom/sc8180x.dtsi#L2286)
 
 ## 启动探测日志
 
