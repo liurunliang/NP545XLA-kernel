@@ -12,10 +12,10 @@
 
 ## 在笔记本上使用
 
-通过固件一次性启动菜单选择 U 盘，让 GRUB 倒计时进入 Debian。接上 RTL8153 和网线，内屏会显示 DHCP 分配的地址及 SSH 主机指纹。从持有构建公钥所对应私钥的 Mac 登录，把下面的占位符换成内屏显示的地址。
+通过固件一次性启动菜单选择 U 盘，让 GRUB 倒计时进入 Debian。接上 RTL8153 和网线，在同一局域网的 Mac 上可以用固定名称登录，即使 DHCP 地址变化也适用。内屏同时显示当次 IP 和 SSH 主机指纹；网络屏蔽 mDNS 时可用该 IP 登录。
 
 ```sh
-ssh -p 2223 liurunliang@<屏上地址>
+ssh -p 2223 liurunliang@np545xla-debian.local
 ```
 
 首次连接时核对内屏指纹。这个账户可以使用 `sudo`。SSH 只接受公钥，主机密钥保存在 U 盘，日常关机使用 `sudo systemctl poweroff`。若需要本机控制台登录，可以先通过 SSH 执行 `sudo passwd liurunliang` 为账户设置密码。
@@ -48,4 +48,4 @@ python3 src/test-debian-qemu.py --image output/debian-final/np545xla-debian.img 
 
 在诊断 Linux 上，内置键盘实际产生了 A 键的按下和松开事件。其 GPIO91 中断也曾在 60 秒内增加 143,290 次。临时解绑该键盘后，IRQ 注销，60 秒内未观测到新增的不完整 HID 报告；在线重新绑定失败，冷启动后恢复。日常 Debian 保留键盘，用限额 32 MiB 的内存 journal 保存服务日志，内核消息可通过 `sudo dmesg` 查看。高频中断的根因仍可用原诊断入口继续调查。
 
-本机 ACPI 的 `ECKB._CRS` 描述了 GIO0 的 640 号脚、低电平触发和上拉。GIO0 到 TLMM 的引脚映射仍待核实。Linux 7.0 中的 `incomplete report (11/261)` 表示一次读回 11 字节，报告头却声明长度为 261；驱动丢弃了这条报告。按键实测和异常计数应分别记录。[Linux I²C HID 输入实现](https://github.com/torvalds/linux/blob/v7.0/drivers/hid/i2c-hid/i2c-hid-core.c)
+本机 ACPI 的 `ECKB._CRS` 描述了 GIO0 的 640 号脚、低电平触发和上拉。该虚拟脚对应 TLMM GPIO125，第五项日用入口据此配置。Linux 7.0 中的 `incomplete report (11/261)` 表示一次读回 11 字节，报告头却声明长度为 261；驱动丢弃了这条报告。按键实测和异常计数应分别记录。[日用设备树与键盘验证](usb-daily.md) · [Linux I²C HID 输入实现](https://github.com/torvalds/linux/blob/v7.0/drivers/hid/i2c-hid/i2c-hid-core.c)
