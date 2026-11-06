@@ -6,18 +6,21 @@ die() { echo "$*" >&2; exit 1; }
 trial=
 lid_trial=
 lid_mode=
+battery_trial=
+latest=
 if [[ ${1:-} == --adreno && $# == 4 ]]; then
     trial=$(realpath "$2")
     set -- "$3" "$4" "$trial/BOOTAA64.EFI"
-elif [[ $# == 3 && ( $1 == --lid || $1 == --lid-edge || $1 == --camera || $1 == --battery || $1 == --battery-diag ) ]]; then
+elif [[ $# == 3 && ( $1 == --lid || $1 == --lid-edge || $1 == --camera || $1 == --battery || $1 == --battery-diag || $1 == --battery-keepalive || $1 == --battery-hotplug || $1 == --battery-ic10irq || $1 == --battery-irqack || $1 == --battery-gpiocharge || $1 == --latest ) ]]; then
     lid_mode=$1
+    if [[ $lid_mode == --latest ]]; then lid_mode=--battery-gpiocharge; latest=1; fi
     lid_trial=$(realpath "$2")
     trial_dt=lid.dtb
     if [[ $lid_mode == --camera ]]; then trial_dt=camera.dtb; fi
-    if [[ $lid_mode == --battery || $lid_mode == --battery-diag ]]; then trial_dt=battery.dtb; fi
+    if [[ $lid_mode == --battery* ]]; then trial_dt=battery.dtb; battery_trial=1; fi
     set -- "$3" "$lid_trial/$trial_dt" "$lid_trial/BOOTAA64.EFI"
 fi
-[[ $# == 3 && $EUID == 0 ]] || die "Usage: sudo $0 manifest.txt daily.dtb BOOTAA64.EFI | --adreno TRIAL_DIR manifest.txt CURRENT_daily.dtb | --lid LID_DIR manifest.txt | --lid-edge EDGE_DIR manifest.txt | --camera CAMERA_DIR manifest.txt | --battery BATTERY_DIR manifest.txt | --battery-diag UPDATED_BATTERY_DIR manifest.txt"
+[[ $# == 3 && $EUID == 0 ]] || die "Usage: sudo $0 manifest.txt daily.dtb BOOTAA64.EFI | --adreno TRIAL_DIR manifest.txt CURRENT_daily.dtb | --lid LID_DIR manifest.txt | --lid-edge EDGE_DIR manifest.txt | --camera CAMERA_DIR manifest.txt | --battery BATTERY_DIR manifest.txt | --battery-diag UPDATED_BATTERY_DIR manifest.txt | --battery-keepalive KEEPALIVE_DIR manifest.txt | --battery-hotplug HOTPLUG_DIR manifest.txt | --battery-ic10irq IRQ_DIR manifest.txt | --battery-irqack ACK_DIR manifest.txt | --battery-gpiocharge GPIO_DIR manifest.txt | --latest LATEST_DIR manifest.txt"
 manifest=$(realpath "$1")
 dt=$(realpath "$2")
 efi=$(realpath "$3")
@@ -39,7 +42,7 @@ fi
 if [[ -n $lid_trial ]]; then
     names=$'BOOTAA64.EFI\nlid.dtb\nbase.txt'
     if [[ $lid_mode == --camera ]]; then names=$'BOOTAA64.EFI\ncamera.dtb\nbase.txt'; fi
-    if [[ $lid_mode == --battery || $lid_mode == --battery-diag ]]; then names=$'BOOTAA64.EFI\nbattery.dtb\nbase.txt'; fi
+    if [[ -n $battery_trial ]]; then names=$'BOOTAA64.EFI\nbattery.dtb\nbase.txt'; fi
     if [[ $lid_mode == --lid-edge ]]; then names+=$'\nImage\nImage.sum'; fi
     [[ $(awk '{print $2}' "$lid_trial/SHA256SUMS") == "$names" ]] || die 'Invalid lid package'
     (cd "$lid_trial" && sha256sum --strict -c SHA256SUMS)
@@ -104,7 +107,7 @@ if [[ -n $lid_trial ]]; then
             die 'Install the matching np545xla-camera package first'
         [[ -s /usr/lib/systemd/system/np545xla-camera.service && -x /usr/bin/np545xla-camera-test ]] ||
             die 'Missing camera service or capture test'
-    elif [[ $lid_mode == --battery || $lid_mode == --battery-diag ]]; then
+    elif [[ -n $battery_trial ]]; then
         bus=/soc@0/geniqup@cc0000/i2c@c88000
         target="$boot/battery-$lid_digest.dtb"
         [[ $(fdtget "$dt" "$bus" status) == okay &&
@@ -114,7 +117,7 @@ if [[ -n $lid_trial ]]; then
         modinfo -n np545_battery >/dev/null || die 'Install the read-only battery package first'
         [[ -x /usr/bin/np545xla-battery-sample && -s /usr/lib/systemd/system/np545-battery-sample.service ]] ||
             die 'Missing battery recorder'
-        if [[ $lid_mode == --battery-diag ]]; then
+        if [[ $lid_mode != --battery ]]; then
             [[ -x /usr/bin/np545xla-charge-observe && -s /usr/lib/systemd/system/np545-charge-observe.service ]] ||
                 die 'Missing read-only PD and charger observer'
             for port in /soc@0/geniqup@ac0000/i2c@a84000 /soc@0/geniqup@cc0000/i2c@c84000; do
@@ -122,9 +125,30 @@ if [[ -n $lid_trial ]]; then
                     die 'Unexpected PD bus or bound child'
             done
         fi
+        if [[ $lid_mode == --battery-gpiocharge ]]; then
+            [[ -x /usr/lib/np545xla-power/gpio_charge.py && -s /usr/lib/systemd/system/np545-gpiocharge.service ]] ||
+                die 'Install the GPIO101 event-driven charge package first'
+        fi
+        if [[ $lid_mode == --battery-irqack || $lid_mode == --battery-gpiocharge ]]; then
+            [[ -x /usr/lib/np545xla-power/irq_ack.py && -s /usr/lib/systemd/system/np545-irq-ack.service ]] ||
+                die 'Install the IC10 IRQ acknowledgment test package first'
+        fi
+        if [[ $lid_mode == --battery-ic10irq || $lid_mode == --battery-irqack || $lid_mode == --battery-gpiocharge ]]; then
+            [[ -x /usr/lib/np545xla-power/ic10_irq.py && -s /usr/lib/systemd/system/np545-ic10-irq.service ]] ||
+                die 'Install the IC10 input edge recorder first'
+        fi
+        if [[ $lid_mode == --battery-hotplug || $lid_mode == --battery-ic10irq || $lid_mode == --battery-irqack || $lid_mode == --battery-gpiocharge ]]; then
+            [[ -x /usr/lib/np545xla-power/hotplug.py && -s /usr/lib/systemd/system/np545-pd-hotplug.service ]] ||
+                die 'Install the hotplug test package first'
+        fi
+        if [[ $lid_mode == --battery-keepalive || $lid_mode == --battery-hotplug || $lid_mode == --battery-ic10irq || $lid_mode == --battery-irqack || $lid_mode == --battery-gpiocharge ]]; then
+            [[ -x /usr/lib/np545xla-power/keepcharge.py && -s /usr/lib/systemd/system/np545-charge-keepalive.service ]] ||
+                die 'Install the charge keepalive trial package first'
+        fi
     fi
-    if [[ $lid_mode == --camera || $lid_mode == --battery || $lid_mode == --battery-diag ]]; then
+    if [[ $lid_mode == --camera || -n $battery_trial ]]; then
         backup="$loader.pre-${lid_mode#--}"
+        if [[ -n $latest ]]; then backup="$loader.pre-latest"; fi
         if [[ ! -e $backup ]]; then
             printf '%s  %s\n' "$base_efi" "$loader" | sha256sum --strict -c -
             install_verified "$loader" "$backup"
@@ -161,7 +185,11 @@ if [[ -n $lid_trial ]]; then
     install_verified "$dt" "$target"
     install_verified "$efi" "$loader"
     sha256sum "$loader" "$target" "$current" "$boot/adreno-$base_overlay.cpio.gz"
-    echo "Installed the optional ${lid_mode#--} menu entry. The default is the verified Adreno desktop."
+    if [[ -n $latest ]]; then
+        echo "Installed the verified GPIO101 entry as the default Samsung desktop."
+    else
+        echo "Installed the optional ${lid_mode#--} menu entry. The default is the verified Adreno desktop."
+    fi
     exit 0
 fi
 if [[ -n $trial ]]; then
