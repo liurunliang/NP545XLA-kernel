@@ -1,0 +1,82 @@
+/dts-v1/;
+/plugin/;
+
+/* UR18/SE3 on this board. Pin roles follow the SC8180x GENI UART. */
+&tlmm {
+	bt_uart_pins: bt-uart-state {
+		cts-pins { pins = "gpio43"; function = "qup13"; bias-pull-down; };
+		rts-tx-pins { pins = "gpio44", "gpio45"; function = "qup13"; drive-strength = <2>; bias-disable; };
+		rx-pins { pins = "gpio46"; function = "qup13"; bias-pull-up; };
+	};
+	/* UR18 wake resource: falling edge on RX, pulled down while asleep. */
+	bt_rx_sleep: bt-rx-sleep-state {
+		pins = "gpio46";
+		function = "gpio";
+		input-enable;
+		bias-pull-down;
+	};
+	bt_enable_pin: bt-enable-state {
+		pins = "gpio170";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+};
+
+/* WBRX on CLSC8180 votes S5A/S6C/S7C. Reuse the active S5A/S6C
+ * levels. The first supported S7C step satisfying 950 mV is 952 mV.
+ * Keep the common rail on for the existing PCIe WLAN path as well. */
+&{/soc@0/rsc@18200000/regulators-1} {
+	vdd-s7-supply = <&vph>;
+	bt_s7c: smps7 {
+		regulator-min-microvolt = <950000>;
+		regulator-max-microvolt = <952000>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+};
+&{/} {
+	qca6390-pmu {
+		compatible = "qcom,qca6390-pmu";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_enable_pin>;
+		bt-enable-gpios = <&tlmm 170 0>;
+		vddio-supply = <&io_1p8>;
+		vddpmu-supply = <&bt_s7c>;
+		vddaon-supply = <&bt_s7c>;
+		vddrfa0p95-supply = <&bt_s7c>;
+		vddrfa1p3-supply = <&bt_s6c>;
+		vddpcie1p3-supply = <&bt_s6c>;
+		vddrfa1p9-supply = <&bt_s5a>;
+		vddpcie1p9-supply = <&bt_s5a>;
+		regulators {
+			bt_common: ldo0 { regulator-name = "bt-pmu-rfa-cmn"; };
+			bt_aon: ldo1 { regulator-name = "bt-pmu-aon"; };
+			bt_cmx: ldo4 { regulator-name = "bt-pmu-cmx"; };
+			bt_rf08: ldo5 { regulator-name = "bt-pmu-rfa-0p8"; };
+			bt_rf12: ldo6 { regulator-name = "bt-pmu-rfa-1p2"; };
+			bt_rf17: ldo7 { regulator-name = "bt-pmu-rfa-1p7"; };
+		};
+	};
+};
+
+&{/soc@0/geniqup@cc0000/serial@c8c000} {
+	status = "okay";
+	/* Retain GIC SPI 585 (level high); GPIO46 is the dedicated wake IRQ. */
+	interrupts-extended = <&intc 0 585 4>, <&tlmm 46 2>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&bt_uart_pins>;
+	pinctrl-1 = <&bt_rx_sleep>;
+	uart-has-rtscts;
+	bluetooth {
+		compatible = "qcom,qca6390-bt";
+		/* Preserve the rate verified with GPIO170 ownership enabled. */
+		max-speed = <3000000>;
+		vddrfacmn-supply = <&bt_common>;
+		vddaon-supply = <&bt_aon>;
+		vddbtcmx-supply = <&bt_cmx>;
+		vddrfa0p8-supply = <&bt_rf08>;
+		vddrfa1p2-supply = <&bt_rf12>;
+		vddrfa1p7-supply = <&bt_rf17>;
+	};
+};
