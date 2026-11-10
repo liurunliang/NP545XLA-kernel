@@ -14,6 +14,9 @@ from keepcharge import (Charger, FIRMWARE_MA, FIRMWARE_MV, StopCharge, log, pack
                         stopping, uptime)
 from np545_charge_observe import BATTERY, DT, Message, Registers, Transfer, port
 
+# Measured firmware presets: unplugged boot and the original powered handoff.
+FIRMWARE_CHARGE = {8696: 2880, FIRMWARE_MV: FIRMWARE_MA}
+
 
 def send(chip, payload):
     data = (C.c_uint8 * len(payload)).from_buffer_copy(payload)
@@ -126,15 +129,21 @@ class InputCharger(Charger):
             raise StopCharge(f"BQ fault, VAP or OTG: {status:#06x}")
         return bool(status & 0x8000)
 
-    def settings(self, expected):
+    def settings(self, expected, *, voltage=FIRMWARE_MV):
+        # 8400 mV is accepted only for a zero-current input-only state. Active
+        # charging uses one of the two measured firmware voltage ceilings.
+        if voltage not in (8400, *FIRMWARE_CHARGE) or (voltage == 8400 and expected):
+            raise StopCharge("unsupported voltage and charge target")
         self.identify()
-        if (self.word(0x12), self.word(0x15), self.word(0x14)) != (0xe70e, FIRMWARE_MV, expected):
+        if (self.word(0x12), self.word(0x15), self.word(0x14)) != (0xe70e, voltage, expected):
             raise StopCharge("charger option, pack voltage limit or charge target changed")
 
-    def limit_input(self):
-        self.settings(0)
+    def limit_input(self, *, voltage=FIRMWARE_MV):
+        self.settings(0, voltage=voltage)
         host = self.word(0x3f)
-        if host == 0x4100:  # power-on default; only lower it to the measured firmware limit
+        # Callers have verified a live 3 A contract before changing an
+        # observed USB (450 mA) or reset (3250 mA) limit to the board's 3 A limit.
+        if host in (0x0900, 0x4100):
             send(self, bytes.fromhex("3f 00 3c"))
             time.sleep(0.05)
         self.check_limits()
@@ -142,6 +151,15 @@ class InputCharger(Charger):
     def check_limits(self):
         if self.word(0x3f) != 0x3c00 or self.word(0x22) != 0x3c00:
             raise StopCharge("input limits do not match the verified 3 A profile")
+
+    def restore_firmware_voltage(self):
+        # BQ25710's 2S reset value is 8400 mV. Restore only this board's measured
+        # 8760 mV ceiling, while charging is stopped; callers must validate the
+        # live pack request and IC10 contract first. Never expose an arbitrary
+        # voltage setter or alter the watchdog/options.
+        self.settings(0, voltage=8400)
+        send(self, bytes([0x15, FIRMWARE_MV & 255, FIRMWARE_MV >> 8]))
+        self.settings(0)
 
 
 def wait_for(description, reader, seconds, delay=0.5):
@@ -188,28 +206,37 @@ def contract(voltage):
     return pd if pd.get("requested_mV") == voltage and pd.get("requested_mA") == 3000 else None
 
 
-def charge_after_replug(sink, chip, known, wait=None):
+def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, voltage=FIRMWARE_MV):
+    # The startup policy can also take over the measured firmware-started
+    # charge. All other callers still require a zero target after a replug.
+    if voltage not in FIRMWARE_CHARGE or initial_current not in (0, FIRMWARE_CHARGE[voltage]):
+        raise StopCharge("unknown initial charge target")
     if wait is None:
         wait = stopping.wait
     switch_owned = False
     charge_owned = False
     try:
         sink.check(known, 12000)
-        pack_target(pack(), starting=True)
-        chip.settings(0)
+        pack_target(pack(), starting=initial_current == 0)
+        chip.settings(initial_current, voltage=voltage)
         present = chip.input_present()
         enabled = sink.switches()
         log("input-before", ac=present, consumer=enabled)
+        if initial_current and (not present or not enabled):
+            raise StopCharge("firmware charge has no verified input path")
         if not enabled:
             if present:
                 raise StopCharge("BQ already supplied through a different path")
-            chip.limit_input()
+            chip.limit_input(voltage=voltage)
             sink.check(known, 12000)
             switch_owned = True
             sink.consumer(True)
         wait_for("BQ adapter present", chip.input_present, 4)
-        chip.limit_input()
-        expected = 0
+        if initial_current:
+            chip.check_limits()
+        else:
+            chip.limit_input(voltage=voltage)
+        expected = initial_current
         last = None
         positive = False
         while not stopping.is_set():
@@ -222,7 +249,7 @@ def charge_after_replug(sink, chip, known, wait=None):
                 raise
             if not chip.input_present():
                 return  # stop; only a confirmed detach can arm the next connection
-            chip.settings(expected)
+            chip.settings(expected, voltage=voltage)
             chip.check_limits()
             battery = pack()
             now = uptime()
