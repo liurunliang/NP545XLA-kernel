@@ -18,6 +18,10 @@ from np545_charge_observe import BATTERY, DT, Message, Registers, Transfer, port
 FIRMWARE_CHARGE = {8696: 2880, FIRMWARE_MV: FIRMWARE_MA}
 
 
+class StopRequested(StopCharge):
+    """A wait was cancelled normally; cleanup failures must still propagate."""
+
+
 def send(chip, payload):
     data = (C.c_uint8 * len(payload)).from_buffer_copy(payload)
     msg = (Message * 1)(Message(chip.address, 0, len(data), data))
@@ -169,7 +173,9 @@ def wait_for(description, reader, seconds, delay=0.5):
         if value:
             return value
         stopping.wait(delay)
-    raise StopCharge("stopped or timed out waiting for " + description)
+    if stopping.is_set():
+        raise StopRequested("stopped while waiting for " + description)
+    raise StopCharge("timed out waiting for " + description)
 
 
 def poll_port():

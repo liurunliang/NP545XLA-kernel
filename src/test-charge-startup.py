@@ -88,6 +88,17 @@ class StartupTests(unittest.TestCase):
         self.charge.assert_called_once_with(self.sink, self.chip, hp.profile(self.twelve),
                                        wait=self.events.wait_charging, initial_current=0, voltage=8760, on_full=ANY)
 
+    def test_cancelled_wait_is_distinct_from_timeout_and_reader_failure(self):
+        self.stop.set()
+        with self.assertRaises(hp.StopRequested):
+            hp.wait_for("input", Mock(), 4)
+        self.stop.clear()
+        with self.assertRaises(hp.StopCharge) as timeout:
+            hp.wait_for("input", Mock(), 0)
+        self.assertNotIsInstance(timeout.exception, hp.StopRequested)
+        with self.assertRaises(OSError):
+            hp.wait_for("input", Mock(side_effect=OSError("I2C failed")), 4)
+
     def test_full_boot_at_5_or_12v_keeps_monitoring_without_changing_8400mv(self):
         for pd in (self.five, self.twelve):
             with self.subTest(voltage=pd["requested_mV"]):

@@ -99,6 +99,36 @@ class CycleTests(unittest.TestCase):
         # Full waiting samples at 22, 52, 82, without one-second battery polling.
         self.assertFalse(any(22 < t < 52 or 52 < t < 82 for t in self.reads))
 
+    def test_real_full_and_recharge_events_keep_standard_supply_online(self):
+        spec = importlib.util.spec_from_file_location('cycle_reporter',
+            src / 'debian-battery/power_supply_report.py')
+        reporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reporter)
+        states = []
+        def observe(event, **data):
+            if event not in ('refresh', 'full-sample'):
+                return
+            message = dict(event=event, boottime=self.now, **data)
+            import json
+            for unit in reporter.SERVICES:
+                row = dict(_BOOT_ID='abcd', _SYSTEMD_INVOCATION_ID='cycle',
+                           _SYSTEMD_UNIT=unit, _UID='0', _TRANSPORT='stdout',
+                           MESSAGE=json.dumps(message))
+                proof = reporter.evidence([row], 'abcd', 'cycle', self.now, service=unit)
+                chip = dict(manufacturer=0x40, part=0x89, current_setting_mA=self.regs[0x14],
+                            voltage_setting_mV=self.regs[0x15],
+                            raw={format(k, '02x'): v for k, v in self.regs.items()})
+                state = reporter.map_state(self.pd, chip, proof)
+                self.assertEqual(state[:2], (7, 1))
+                self.assertEqual(state[6], 8696000)
+                if unit == reporter.SERVICE:
+                    states.append((event, state[5]))
+        with patch.object(hp, 'log', side_effect=observe), patch.object(cs, 'log', side_effect=observe):
+            self.run_cycle()
+        self.assertEqual(states[0], ('refresh', 1024000))
+        self.assertEqual(states[-1], ('refresh', 1024000))
+        self.assertGreaterEqual(states.count(('full-sample', 0)), 2)
+
     def test_soc_hysteresis_requires_two_consecutive_eligible_samples(self):
         self.end = 174
         def timeline(t):

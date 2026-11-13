@@ -67,14 +67,14 @@ class InterruptTests(unittest.TestCase):
 
 
 class EntryTests(unittest.TestCase):
-    def test_new_policy_requires_explicit_startup_flag_and_preserves_legacy_path(self):
-        for mode in ("legacy", "cmdline", "argument"):
+    def test_latest_and_explicit_startup_preserve_the_legacy_entry(self):
+        for mode in ("legacy", "latest", "cmdline", "argument"):
             startup = mode != "legacy"
             with self.subTest(mode=mode), TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
                 cmdline = root / "cmdline"
                 cmdline.write_text("np545.gpiocharge=1 np545.battery=1"
-                                   + (" np545.chargestartup=1" if mode == "cmdline" else ""))
+                                   + {"latest": " np545.media=1", "cmdline": " np545.chargestartup=1"}.get(mode, ""))
                 (root / "compatible").write_bytes(b"samsung,np545xla\0qcom,sc8180x\0")
                 (root / "device").mkdir()
                 (root / "device/sbs_status").touch()
@@ -109,6 +109,18 @@ class EntryTests(unittest.TestCase):
                     legacy_boot.assert_called_once_with()
                     legacy_check.assert_called_once_with(sink, chip, known)
                     legacy_run.assert_called_once_with(events, sink, chip, known)
+
+    def test_cancel_is_success_only_outside_sleep_and_cleanup_faults_stay_failed(self):
+        stop = gc.stopping.__class__()
+        stop.set()
+        for args in ([], ["--startup", "--sleep"]):
+            for error in (gc.StopRequested("cancelled"), gc.StopCharge("bad readback"),
+                          OSError("zero-current write failed"), RuntimeError("cleanup failed")):
+                expected = 0 if not args and isinstance(error, gc.StopRequested) else 1
+                with self.subTest(args=args, error=type(error).__name__), \
+                        patch.object(gc, "stopping", stop), patch.object(gc, "run", side_effect=error), \
+                        patch.object(gc, "log"):
+                    self.assertEqual(gc.main(args), expected)
 
     def test_sleep_ack_follows_resource_release_and_failure_never_acknowledges(self):
         import charge_sleep

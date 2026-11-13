@@ -12,7 +12,7 @@ import sys
 import time
 
 import ic10_irq as trace
-from hotplug import (FIRMWARE_MA, InputCharger, Sink, StopCharge, boot_profile, charge_after_replug,
+from hotplug import (FIRMWARE_MA, InputCharger, Sink, StopCharge, StopRequested, boot_profile, charge_after_replug,
                      check_boot_input, log, pack, poll_port, profile, stopping, uptime, wait_for)
 from irq_ack import AckPort, PIN, acknowledge, claim_gpio
 from np545_charge_observe import BATTERY, DT
@@ -136,7 +136,7 @@ def run(*, startup=False, sleep=False):
             or args & {"np545.hotplug=1", "np545.irqack=1", "np545.ic10irq=1", "np545.keepcharge=1"}
             or b"samsung,np545xla" not in (DT / "compatible").read_bytes().split(b"\0")):
         raise StopCharge("select the dedicated GPIO101 hotplug entry")
-    startup = startup or "np545.chargestartup=1" in args
+    startup = startup or bool(args & {"np545.media=1", "np545.chargestartup=1"})
     if sleep and not startup:
         raise StopCharge("sleep mode requires the startup policy")
     pause = None
@@ -196,13 +196,23 @@ def run(*, startup=False, sleep=False):
         pause.released()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--startup", action="store_true", help="opt into the IC10 startup candidate")
+    parser.add_argument("--startup", action="store_true", help="use the IC10 startup policy outside Latest")
     parser.add_argument("--sleep", action="store_true", help="opt into the systemd sleep handshake")
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     try:
         run(startup=options.startup, sleep=options.sleep)
+    except StopRequested as exc:
+        # The optional sleep path requires its own successful resource-release
+        # acknowledgement. A cancelled wait cannot stand in for that proof.
+        log("exit" if options.sleep else "stopped", reason=str(exc))
+        return 1 if options.sleep else 0
     except (StopCharge, RuntimeError, OSError, ValueError) as exc:
         log("exit", reason=str(exc))
-        sys.exit(0 if stopping.is_set() and not options.sleep else 1)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
