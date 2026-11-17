@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // Read-only SBS telemetry for the optional Samsung NP545XLA device tree.
 #include <linux/i2c.h>
+#include <linux/ktime.h>
+#include "np545_battery.h"
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
@@ -154,6 +156,46 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 	val->intval = raw;
 	return 0;
 }
+
+/* Same read-only gauge owns SBS access; consumers receive a fresh, timed
+ * snapshot instead of opening the I2C address or reading kernel sysfs files.
+ */
+int np545_battery_snapshot(struct power_supply *psy, struct nc_sample *sample)
+{
+	struct np545_battery *bat;
+	u64 began = ktime_to_ms(ktime_get_boottime());
+	int value;
+
+	if (!psy || psy->desc->get_property != get_property)
+		return -ENODEV;
+	bat = power_supply_get_drvdata(psy);
+#define READ_FIELD(field, reg) do { \
+	value = word(bat, reg); \
+	if (value < 0) return value; \
+	if (value == 0xffff) return -ENODATA; \
+	sample->field = value; \
+} while (0)
+	READ_FIELD(flags, SBS_STATUS);
+	READ_FIELD(capacity, SBS_SOC);
+	READ_FIELD(temp, SBS_TEMPERATURE);
+	sample->temp -= 2731;
+	READ_FIELD(voltage_mv, SBS_VOLTAGE);
+	value = word(bat, SBS_CURRENT);
+	if (value < 0)
+		return value;
+	sample->current_ma = (s16)value;
+	value = capacity(bat, SBS_REMAINING, false);
+	if (value < 0)
+		return value;
+	sample->charge_mah = value / 1000;
+	READ_FIELD(request_ma, SBS_REQUEST_CURRENT);
+	READ_FIELD(request_mv, SBS_REQUEST_VOLTAGE);
+#undef READ_FIELD
+	sample->stamp_ms = ktime_to_ms(ktime_get_boottime());
+	sample->duration_ms = sample->stamp_ms - began;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(np545_battery_snapshot);
 
 static const struct power_supply_desc supply_desc = {
 	.name = "np545-battery",

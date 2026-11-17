@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Actual modules on fake I2C/GPIO in network-free ARM64 QEMU. Never real hardware."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+from pathlib import Path
+import subprocess
+
+spec = importlib.util.spec_from_file_location('cpio', Path(__file__).with_name('test-power-supply-qemu.py'))
+cpio = importlib.util.module_from_spec(spec); spec.loader.exec_module(cpio)
+INIT = r'''#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "NC_KERNEL_NOTES_SHA256=$(sha256sum /sys/kernel/notes | cut -d' ' -f1)"
+fail() { echo "NC_QEMU_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
+trap 'fail unexpected_exit' EXIT
+set -e
+insmod /np545_battery.ko
+insmod /np545_charge_sim.ko
+insmod /np545_charger.ko
+p=/sys/class/power_supply/np545-usb-c
+s=/sys/devices/platform/np545-charge-sim
+c=/sys/devices/platform/np545-charger
+wait_value() {
+    i=0
+    while [ "$i" -lt 45 ]; do
+        actual=$(cat "$1" 2>/dev/null || true)
+        [ "$actual" = "$2" ] && return 0
+        sleep 1; i=$((i+1))
+    done
+    fail "$1 wanted=$2 actual=$actual"
+}
+wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/input_current_limit" 2300000
+cat "$s/registers"
+echo full > "$s/scenario"
+wait_value "$p/constant_charge_current" 0
+wait_value "$p/status" Full
+sleep 3
+grep -q 'target=0.*option_writes=0' "$s/registers" || fail full_hold
+# Actual timer/qualification path, not a mocked policy function.
+echo 95 > "$s/scenario"
+wait_value "$p/constant_charge_current" 1024000
+echo 80 > "$p/charge_control_end_threshold"
+wait_value "$p/constant_charge_current" 0
+wait_value "$p/charge_control_start_threshold" 75
+if echo 90 > "$p/charge_control_end_threshold"; then fail invalid_limit; fi
+echo 100 > "$p/charge_control_end_threshold"
+wait_value "$p/constant_charge_current" 1024000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+# The real disconnected PD chip can stop ACKing I2C; sysfs must remain fresh.
+echo quiet > "$s/scenario"
+sleep 5
+i=0
+while [ "$i" -lt 8 ]; do
+    [ "$(cat "$p/online")" = 0 ] || fail quiet_online
+    [ "$(cat "$p/constant_charge_current")" = 0 ] || fail quiet_target
+    [ "$(cat "$p/status")" = Discharging ] || fail quiet_status
+    sleep 1; i=$((i+1))
+done
+echo unattached-source > "$s/scenario"
+sleep 5
+wait_value "$p/online" 0
+grep -q '^waiting-input error=0' "$c/control_state" || fail unattached_source
+cat "$c/pd_observation"
+echo 5v12 > "$s/scenario"
+wait_value "$p/voltage_max" 12000000
+wait_value "$p/constant_charge_current" 1024000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 5v15 > "$s/scenario"
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/constant_charge_current" 1024000
+# Exercise actual device PM callbacks, but never enter QEMU platform sleep.
+echo devices > /sys/power/pm_test
+echo mem > /sys/power/state
+echo none > /sys/power/pm_test
+wait_value "$p/constant_charge_current" 1024000
+echo fault > "$s/scenario"
+sleep 2
+grep -q fault-latched "$c/control_state" || fail fault_latch
+grep -q 'target=0' "$s/registers" || fail fault_zero
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 15 > "$s/scenario"
+wait_value "$p/constant_charge_current" 1024000
+# Real remove/reprobe must release GPIO, bus addresses, work and standard device.
+rmmod np545_charger
+[ ! -e "$p" ] || fail stale_supply
+grep -q 'target=0.*option_writes=0' "$s/registers" || fail unload_zero
+insmod /np545_charger.ko charge_limit=80
+wait_value "$p/constant_charge_current" 0
+wait_value "$p/charge_control_end_threshold" 80
+rmmod np545_charger
+rmmod np545_charge_sim
+rmmod np545_battery
+echo NC_QEMU_PASS
+trap - EXIT
+poweroff -f
+while :; do sleep 1; done
+'''
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
+    p.add_argument('--qemu',default='qemu-system-aarch64')
+    p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
+    a=p.parse_args(); a.output.mkdir(parents=True,exist_ok=False)
+    files={'bin/busybox':a.busybox}
+    for name in ('np545_battery','np545_charge_sim','np545_charger'):files[name+'.ko']=a.modules/(name+'.ko')
+    cpio.INIT=INIT
+    if a.no_pm:
+        cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
+    ramdisk=a.output.resolve()/'test.cpio';ramdisk.write_bytes(cpio.archive(files))
+    dtb=a.output.resolve()/'fake.dtb'
+    base=[a.qemu,'-nodefaults','-accel','hvf','-cpu','host','-m','768','-smp','2',
+          '-display','none','-monitor','none','-nic','none','-no-reboot']
+    subprocess.run([*base,'-machine',f'virt,acpi=off,gic-version=3,dumpdtb={dtb}'],check=True,capture_output=True)
+    def put(path,prop,*values,kind='s'):
+        subprocess.run(['fdtput','-t',kind,str(dtb),path,prop,*map(str,values)],check=True)
+    put('/','compatible','samsung,np545xla','linux,np545-charge-sim','linux,dummy-virt')
+    for node in ('/soc@0','/soc@0/geniqup@ac0000','/soc@0/geniqup@ac0000/i2c@a84000',
+                 '/soc@0/geniqup@cc0000','/soc@0/geniqup@cc0000/i2c@c88000',
+                 '/soc@0/geniqup@cc0000/i2c@c88000/battery@b'):
+        subprocess.run(['fdtput','-c',str(dtb),node],check=True)
+    bus='/soc@0/geniqup@cc0000/i2c@c88000'
+    put(bus,'#address-cells',1,kind='u');put(bus,'#size-cells',0,kind='u')
+    put(bus+'/battery@b','compatible','samsung,np545xla-battery-ro')
+    put(bus+'/battery@b','reg',11,kind='u')
+    serial=a.output.resolve()/'serial.log'
+    command=[*base,'-machine','virt,acpi=off,gic-version=3','-dtb',str(dtb),
+             '-serial','file:'+str(serial),'-kernel',str(a.image.resolve()),'-initrd',str(ramdisk),
+             '-append','console=ttyAMA0,115200 rdinit=/init loglevel=6 panic=1']
+    result=dict(passed=False,physical_hardware=False,command=command,
+                sha256={n:hashlib.sha256(f.read_bytes()).hexdigest() for n,f in files.items()})
+    try:
+        with (a.output/'qemu.log').open('w') as log:
+            run=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220)
+        result['exit']=run.returncode
+        trace=serial.read_text(errors='replace')
+        assert run.returncode==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]
+        assert not any(s in trace for s in ('NC_QEMU_FAIL','BUG:','WARNING:','Oops:')),trace[-6000:]
+        result['kernel_notes_sha256']=re.search(r'NC_KERNEL_NOTES_SHA256=([a-f0-9]{64})', trace).group(1)
+        result['pm_tested']=not a.no_pm
+        result['passed']=True
+    finally:
+        (a.output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    print(json.dumps(result))
+if __name__=='__main__':main()

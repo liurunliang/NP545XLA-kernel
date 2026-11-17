@@ -29,6 +29,7 @@ artifacts=$(realpath "$2")
 cmp "$artifacts/kernel.config" "$obj/.config"
 cmp "$artifacts/Image" "$obj/arch/arm64/boot/Image"
 cp "$here/debian-battery/np545_battery.c" "$stage/"
+cp "$here/debian-battery/np545_battery.h" "$here/debian-battery/np545_charge_core.h" "$stage/"
 echo 'obj-m := np545_battery.o' > "$stage/Kbuild"
 make -C "$obj" M="$stage" ARCH=arm64 W=1 modules
 # Verify the module's only SMBus transfer function is the read-word helper.

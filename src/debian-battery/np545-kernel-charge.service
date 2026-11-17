@@ -1,0 +1,15 @@
+[Unit]
+Description=Load NP545XLA kernel charging and persistent charge limit
+After=systemd-modules-load.service
+ConditionPathExists=/sys/firmware/devicetree/base/compatible
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/np545xla-kernel-charge start
+ExecStopPost=/usr/bin/np545xla-kernel-charge stop
+TimeoutStartSec=40
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

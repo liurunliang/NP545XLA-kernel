@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* QEMU-only test fixture. Deliberately not distributed in the hardware package. */
+#include <linux/gpio/driver.h>
+#include <linux/i2c.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/sysfs.h>
+
+static DEFINE_MUTEX(lock);
+static struct platform_device *pdev;
+static struct i2c_adapter pd_bus, bat_bus;
+static struct gpio_chip gpio;
+static int irq, mv = 15000, soc = 90, temp = 290, flags = 0x80;
+static bool offer12 = true, low, fail_charge, pd_quiet, source_unattached;
+static u16 regs[256];
+static unsigned int writes[256], selections, selected = 3;
+static void put(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static u32 fixed(int volts) { return (volts / 50) << 10 | 300; }
+static u32 state(void) { return mv ? 0x01000015 : source_unattached ? 0x02000000 : 0; }
+static int sbs(u8 reg)
+{
+	switch (reg) {
+	case 3: return 0;
+	case 8: return temp + 2731;
+	case 9: return 8400;
+	case 0xa: return (u16)(mv ? regs[0x14] ? 1024 : 0 : -800);
+	case 0xd: return soc;
+	case 0xf: return 4500;
+	case 0x10: case 0x18: return 5500;
+	case 0x14: return 4256;
+	case 0x15: return 8860;
+	case 0x16: return flags;
+	case 0x19: return 7600;
+	case 0x1a: return 0x0031;
+	default: return 0;
+	}
+}
+static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
+{
+	u8 *data;
+	unsigned int reg, value, index;
+	int ret = count;
+	bool is_pd = adap == &pd_bus;
+
+	mutex_lock(&lock);
+	if (is_pd && pd_quiet) {
+		mutex_unlock(&lock);
+		return -ENXIO;
+	}
+	if (count == 2 && !(msgs[0].flags & I2C_M_RD) && (msgs[1].flags & I2C_M_RD)) {
+		data = msgs[1].buf;
+		memset(data, 0, msgs[1].len);
+		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len == 2) {
+			reg = msgs[0].buf[0] << 8 | msgs[0].buf[1];
+			switch (reg) {
+			case 0x20: put(data, state()); break;
+			case 0x60: put(data, 0xa0); break;
+			case 0x14: data[1] = !!mv; break;
+			case 0x260:
+				data[0] = 1; data[1] = 0x30;
+				put(data + 4, fixed(5000)); put(data + 8, fixed(offer12 ? 12000 : 9000));
+				put(data + 12, fixed(15000)); break;
+			case 0x240:
+				index = mv == 5000 ? 1 : mv == 12000 ? 2 : 3;
+				data[0] = 2; data[1] = 0x10;
+				put(data + 4, index << 28 | 300 << 10 | 300); break;
+			case 8: case 0x30: break;
+			default: ret = -EINVAL;
+			}
+		} else if (!is_pd && msgs[0].len == 1 && msgs[1].len == 2) {
+			reg = msgs[0].buf[0];
+			value = msgs[0].addr == 0xb ? sbs(reg) : regs[reg];
+			data[0] = value; data[1] = value >> 8;
+		} else ret = -EINVAL;
+	} else if (count == 1 && !(msgs[0].flags & I2C_M_RD)) {
+		data = msgs[0].buf;
+		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len >= 3 && data[0] == 0 && data[1] == 0x10) {
+			if (msgs[0].len == 3 && data[2] == 1) low = false;
+			else if (msgs[0].len >= 4 && data[2] == 3) {
+				switch (data[3]) {
+				case 0x92: break;
+				case 3: selected = data[4]; selections++; break;
+				case 2: mv = selected == 2 ? 12000 : 15000; break;
+				case 0x91: break;
+				default: ret = -EINVAL;
+				}
+			} else ret = -EINVAL;
+		} else if (!is_pd && msgs[0].addr == 9 && msgs[0].len == 3) {
+			reg = data[0]; value = data[1] | data[2] << 8;
+			writes[reg]++;
+			if (reg == 0x14 && value && fail_charge) ret = -EIO;
+			else {
+				regs[reg] = value;
+				if (reg == 0x3f) regs[0x22] = value;
+			}
+		} else ret = -EINVAL;
+	} else ret = -EINVAL;
+	mutex_unlock(&lock);
+	return ret;
+}
+static u32 functionality(struct i2c_adapter *a) { return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL; }
+static const struct i2c_algorithm algo = { .master_xfer = transfer, .functionality = functionality };
+static int direction(struct gpio_chip *gc, unsigned int offset) { return 1; }
+static int input(struct gpio_chip *gc, unsigned int offset) { return 0; }
+static int get(struct gpio_chip *gc, unsigned int offset) { return !READ_ONCE(low); }
+static int to_irq(struct gpio_chip *gc, unsigned int offset) { return offset == 101 ? irq : -EINVAL; }
+static void irq_noop(struct irq_data *data) { }
+static int irq_type(struct irq_data *data, unsigned int type) { return 0; }
+static struct irq_chip chip = { .name = "np545-sim", .irq_mask = irq_noop,
+	.irq_unmask = irq_noop, .irq_set_type = irq_type };
+
+static ssize_t scenario_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t len)
+{
+	int ret = 0;
+	bool notify = true;
+	mutex_lock(&lock);
+	if (sysfs_streq(buf, "detach")) { mv = 0; regs[0x20] = 0; }
+	else if (sysfs_streq(buf, "quiet")) { pd_quiet = true; notify = false; }
+	else if (sysfs_streq(buf, "unattached-source")) { pd_quiet = false; source_unattached = true; notify = false; }
+	else if (sysfs_streq(buf, "12")) { pd_quiet = source_unattached = false; mv = 12000; regs[0x20] = 0x8000; }
+	else if (sysfs_streq(buf, "15")) { pd_quiet = source_unattached = false; mv = 15000; regs[0x20] = 0x8000; }
+	else if (sysfs_streq(buf, "5v12") || sysfs_streq(buf, "5v15")) {
+		pd_quiet = source_unattached = false; mv = 5000; offer12 = sysfs_streq(buf, "5v12"); regs[0x20] = 0x8000;
+	} else if (sysfs_streq(buf, "full")) { soc = 100; flags = 0x40e0; }
+	else if (sysfs_streq(buf, "95")) { soc = 95; flags = 0x80; }
+	else if (sysfs_streq(buf, "fault")) { regs[0x20] = 0x8080; }
+	else if (sysfs_streq(buf, "write-fail")) { fail_charge = true; }
+	else if (sysfs_streq(buf, "write-ok")) { fail_charge = false; }
+	else if (sysfs_streq(buf, "hot")) { temp = 401; }
+	else ret = -EINVAL;
+	if (!ret && notify) low = true;
+	mutex_unlock(&lock);
+	if (ret) return ret;
+	if (notify) generic_handle_irq_safe(irq);
+	return len;
+}
+static DEVICE_ATTR_WO(scenario);
+static ssize_t registers_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	ssize_t len;
+	mutex_lock(&lock);
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u\n",
+			mv, regs[0x14], regs[0x15], regs[0x3f], regs[0x12], writes[0x12], selections);
+	mutex_unlock(&lock);
+	return len;
+}
+static DEVICE_ATTR_RO(registers);
+static struct attribute *sim_attrs[] = { &dev_attr_scenario.attr, &dev_attr_registers.attr, NULL };
+ATTRIBUTE_GROUPS(sim);
+static int add_bus(struct i2c_adapter *bus, const char *name, const char *path)
+{
+	strscpy(bus->name, name, sizeof(bus->name));
+	bus->owner = THIS_MODULE; bus->algo = &algo;
+	bus->dev.parent = &pdev->dev;
+	bus->dev.of_node = of_find_node_by_path(path);
+	if (!bus->dev.of_node) return -ENODEV;
+	return i2c_add_adapter(bus);
+}
+static int __init sim_init(void)
+{
+	int ret;
+	if (!of_machine_is_compatible("linux,np545-charge-sim")) return -ENODEV;
+	regs[0xfe] = 0x40; regs[0xff] = 0x89; regs[0x12] = 0xe70e;
+	regs[0x14] = 3776; regs[0x15] = 8760; regs[0x20] = 0x8000;
+	regs[0x3f] = regs[0x22] = 0x2e00;
+	pdev = platform_device_register_simple("np545-charge-sim", -1, NULL, 0);
+	if (IS_ERR(pdev)) return PTR_ERR(pdev);
+	ret = sysfs_create_groups(&pdev->dev.kobj, sim_groups);
+	if (ret) goto device;
+	irq = irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE);
+	if (irq < 0) { ret = irq; goto groups; }
+	irq_set_chip_and_handler(irq, &chip, handle_simple_irq);
+	irq_clear_status_flags(irq, IRQ_NOREQUEST | IRQ_NOPROBE);
+	gpio.label = "3100000.pinctrl"; gpio.parent = &pdev->dev; gpio.owner = THIS_MODULE;
+	gpio.base = -1; gpio.ngpio = 102; gpio.get_direction = direction;
+	gpio.direction_input = input; gpio.get = get; gpio.to_irq = to_irq;
+	ret = gpiochip_add_data(&gpio, NULL);
+	if (ret) goto descriptor;
+	ret = add_bus(&pd_bus, "np545-fake-pd", "/soc@0/geniqup@ac0000/i2c@a84000");
+	if (ret) goto gpio_out;
+	ret = add_bus(&bat_bus, "np545-fake-battery", "/soc@0/geniqup@cc0000/i2c@c88000");
+	if (ret) goto pd_out;
+	return 0;
+pd_out:
+	i2c_del_adapter(&pd_bus);
+gpio_out:
+	gpiochip_remove(&gpio);
+descriptor:
+	irq_free_descs(irq, 1);
+groups:
+	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
+device:
+	platform_device_unregister(pdev);
+	return ret;
+}
+static void __exit sim_exit(void)
+{
+	i2c_del_adapter(&bat_bus); i2c_del_adapter(&pd_bus);
+	of_node_put(bat_bus.dev.of_node); of_node_put(pd_bus.dev.of_node);
+	gpiochip_remove(&gpio); irq_free_descs(irq, 1);
+	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
+	platform_device_unregister(pdev);
+}
+module_init(sim_init);
+module_exit(sim_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("QEMU-only fake NP545XLA charging buses and GPIO");
