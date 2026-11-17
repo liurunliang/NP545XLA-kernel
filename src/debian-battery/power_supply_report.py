@@ -23,13 +23,17 @@ EVIDENCE_SECONDS = 65
 # These versions have measured, documented full-sample/refresh semantics.
 # A controller upgrade requires reviewing its event contract, not blindly trusting JSON.
 HASHES = {
-    'gpio_charge.py': 'f87c71e963f02b3ca59b4f62285d6bea4ee9217e3b430c962828a221a07236aa',
+    'daily_charge.py': '017e5c682c8713bd48b082663a7f80a755e5f6e9322a277f2ae5d257050b9717',
+    'daily_input.py': 'dd9ba62fcbf22a97ad511ec8df561af8794ae948917646301185620d3450abe7',
+    'daily_policy.py': '6c26b36d9802faefe81f877c9f7ec664df56e0a8b405aba460cfb8659742ba78',
+    'gpio_charge.py': 'a80594c5160505369cadc80eeec6acfd7c053288557bf95b0e74ced358e19da0',
     'np545_charge_observe.py': 'e31120090febc01d36f7aa3a2fc7018d50310cb5227c6b6b7cdbee867ab9b215',
     'irq_ack.py': '857a5d49437fc9c32efe2496a0e6117ea5cc6eee3889711f760e6a47357bbda5',
     'ic10_irq.py': '6d28c1c21efbdaff0d34d7be54baeb2f57290240b34578f493f796e4397db4d4',
     'keepcharge.py': '52796031f724a80d598f7df6ff45f50facf6cea2b62206d0b623155e930062c1',
-    'hotplug.py': 'ba09a94df908ab0ecc78063973786c4b548eee0c6321de65711d801fee181a5d',
-    'charge_startup.py': '1eb9667515b62e363fd550573bc184ad7cb3835f87670d16be538aa40a7d8bec',
+    'hotplug.py': '632ef36cb25e58d314b78d84c6887e0cf496d718ded8f5f6b1a65d8b4048b326',
+    'firmware_input.py': '2eb87e0a9145c26f7fbd675cf07832d605502b58d6df5cba184f0ac856e365fd',
+    'charge_startup.py': 'c115754fcbdaaf56d8e7ab07fbb51b1d7acc09feb74d92958bdd0cb7dab5a4db',
 }
 
 SLEEP_HASH = 'c60308f5129f84055a3bb27a938efea6733f4fc836e9c355cf8ce07acb1d8b6d'
@@ -109,7 +113,27 @@ def evidence(rows, boot_id, invocation, now, *, service=SERVICE):
         return latest
     if latest.get('event') == 'refresh' and latest.get('ac') is True:
         return latest
+    if (service == SERVICE and latest.get('event') == 'daily-sample'
+            and latest.get('ac') is True and latest.get('input_mode') == 'daily-v1'):
+        return latest
     return None
+
+
+def input_proof_matches(pd, proof):
+    index = pd.get('selected_pdo')
+    if (type(index) is not int or not 1 <= index <= 7
+            or proof.get('input_pdo_index') != index
+            or proof.get('input_mV') != pd['requested_mV']):
+        return False
+    try:
+        caps = bytes.fromhex(pd['caps_hex'])
+        header = int.from_bytes(caps[:2], 'little')
+        pdo = int.from_bytes(caps[index*4:index*4+4], 'little')
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (len(caps) == 32 and header & 0x801f == 1 and index <= ((header >> 12) & 7)
+            and pdo >> 30 == 0 and ((pdo >> 10) & 1023) * 50 == pd['requested_mV']
+            and pdo & 1023 == 300 and proof.get('input_pdo') == pdo)
 
 
 def map_state(pd, chip, proof):
@@ -123,20 +147,53 @@ def map_state(pd, chip, proof):
     if pd.get('attached') is False and pd.get('pd_state') == 0:
         return (1, 0, 0, 0, 0, 0, 0)
     if (pd.get('attached') is not True or pd.get('pd_state') != 21
-            or pd.get('requested_mV') not in (5000, 12000)
+            or pd.get('requested_mV') not in (5000, 12000, 15000)
             or pd.get('requested_mA') != 3000 or proof is None):
         return unknown
+    input_raw, input_ua = 0x3c00, 3000000
+    daily = proof.get('input_mode') == 'daily-v1'
+    if daily:
+        allowed = {12000: (0x2e00, 0x3c00), 15000: (0x2e00,)}
+        input_raw = proof.get('input_limit_raw')
+        if (input_raw not in allowed.get(pd['requested_mV'], ())
+                or not input_proof_matches(pd, proof)):
+            return unknown
+        input_ua = (input_raw >> 8) * 50000
+    elif pd['requested_mV'] == 15000:
+        # Only the opt-in producer proves an already enabled firmware path.
+        # The observed 0x2e00 setting is 2300 mA with the existing 10 mOhm scaling.
+        if (proof.get('input_mode') != 'firmware-15v-v1'
+                or proof.get('input_mV') != 15000 or proof.get('input_limit_raw') != 0x2e00
+                or type(pd.get('selected_pdo')) is not int
+                or not 1 <= pd['selected_pdo'] <= 7
+                or proof.get('input_pdo_index') != pd['selected_pdo']):
+            return unknown
+        try:
+            caps = bytes.fromhex(pd['caps_hex'])
+            header = int.from_bytes(caps[:2], 'little')
+            index = pd['selected_pdo']
+            pdo = int.from_bytes(caps[index*4:index*4+4], 'little')
+        except (KeyError, TypeError, ValueError):
+            return unknown
+        if (len(caps) != 32 or header & 0x801f != 1 or index > ((header >> 12) & 7)
+                or pdo >> 30 or (pdo >> 10) & 1023 != 300 or pdo & 1023 != 300
+                or proof.get('input_pdo') != pdo):
+            return unknown
+        input_raw, input_ua = 0x2e00, 2300000
+    elif proof.get('input_mode') is not None:
+        return unknown  # Never apply stale 15 V input-path proof to a 12 V contract.
     raw = chip.get('raw', {})
     current, voltage = chip.get('current_setting_mA'), chip.get('voltage_setting_mV')
     if (chip.get('error') or (chip.get('manufacturer'), chip.get('part')) != (0x40, 0x89)
-            or raw.get('12') != 0xe70e or raw.get('22') != 0x3c00 or raw.get('3f') != 0x3c00
+            or raw.get('12') != 0xe70e or raw.get('22') != input_raw or raw.get('3f') != input_raw
             or type(current) is not int or not 0 <= current <= 1024 or current % 64
             or voltage not in (8400, 8696, 8760) or (voltage == 8400 and current)
+            or (pd['requested_mV'] == 15000 and not daily and voltage != 8760)
             or raw.get('14') != current or raw.get('15') != voltage
             or proof.get('readback_mA') != current):
         return unknown
     return (7, 1, pd['requested_mV'] * 1000, pd['requested_mA'] * 1000,
-            3000000, current * 1000, voltage * 1000)
+            input_ua, current * 1000, voltage * 1000)
 
 
 def encode(state, stamp_ns):

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Opt-in IC10 startup policy for the original 12 V / 3 A source."""
+"""IC10 12 V startup policy with opt-in adoption of an existing firmware input."""
 import sys
 from hotplug import (FIRMWARE_CHARGE, FIRMWARE_MV, StopCharge, charge_after_replug, is_detached, log,
                      pack, pack_target, poll_port, profile, stopping, uptime, wait_for)
@@ -31,7 +31,7 @@ def check_idle_pack(battery):
         raise StopCharge("invalid pack reading during full standby")
 
 
-def wait_full(events, sink, chip, known, *, input_voltage, charge_voltage):
+def wait_full(events, sink, chip, known, *, input_voltage, charge_voltage, input_proof=None):
     """Hold zero current; two fresh eligible samples are required for recharge.
 
     Only the startup candidate calls this. Port IRQs and SIGTERM still interrupt
@@ -65,7 +65,7 @@ def wait_full(events, sink, chip, known, *, input_voltage, charge_voltage):
             ready += 1
         else:
             ready = 0
-        log("full-sample", eligible_samples=ready, readback_mA=0, **battery)
+        log("full-sample", eligible_samples=ready, readback_mA=0, **(input_proof or {}), **battery)
         if ready >= 2 and not stopping.is_set():
             log("recharge-ready", capacity=battery["capacity"])
             return True
@@ -163,15 +163,17 @@ class FullInput:
                     log("full-consumer-off")
 
 
-def recover_startup(events, sink, chip, on_sleep=None):
+def recover_startup(events, sink, chip, on_sleep=None, *, firmware_input=False):
+    if firmware_input and on_sleep is not None:
+        raise StopCharge("firmware input adoption is not enabled for sleep")
     standby = FullInput(sink, chip, on_sleep)
     try:
-        _recover_startup(events, sink, chip, standby)
+        _recover_startup(events, sink, chip, standby, firmware_input=firmware_input)
     finally:
         standby.close()
 
 
-def _recover_startup(events, sink, chip, standby):
+def _recover_startup(events, sink, chip, standby, *, firmware_input=False):
     """Inspect boot once, then use GPIO101 to start bounded connection windows.
 
     A NACK at boot is not proof of detachment and authorizes no write. It leaves
@@ -228,6 +230,25 @@ def _recover_startup(events, sink, chip, standby):
             continue
         expired = uptime() >= deadline
         voltage = pd.get("requested_mV")
+        if voltage == 15000 and firmware_input:
+            from firmware_input import adopt_input
+            adopt_input(events, sink, chip, pd)
+            # A new contract is only eligible after a confirmed physical detach.
+            armed, requested, deadline = False, False, None
+            continue
+        if voltage == 5000 and firmware_input:
+            try:
+                profile(pd)  # Retain the original 12 V negotiation when available.
+            except StopCharge:
+                # A 15 V-only source may still be transitioning after attach.
+                # Do not initialize BQ or request a PDO while firmware settles.
+                profile(pd, 15000)
+                if pd.get("requested_mA") != 3000:
+                    raise StopCharge("unreviewed firmware initial contract")
+                if expired:
+                    raise StopCharge("timed out waiting for firmware 15 V contract")
+                log("firmware-input-wait", pd=pd)
+                continue
         if voltage:
             candidate = profile(pd)
             if (known is not None and candidate != known

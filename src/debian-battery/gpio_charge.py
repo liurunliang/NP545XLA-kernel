@@ -130,13 +130,17 @@ def stop(*unused):
     stopping.set()
 
 
-def run(*, startup=False, sleep=False):
+def run(*, startup=False, sleep=False, firmware_input=False, daily=False):
+    if daily and (sleep or firmware_input):
+        raise StopCharge('daily mode cannot be combined with sleep or firmware-input')
+    if firmware_input and sleep:
+        raise StopCharge("firmware input adoption is not enabled for sleep")
     args = set(Path("/proc/cmdline").read_text().split())
     if (not {"np545.gpiocharge=1", "np545.battery=1"} <= args
             or args & {"np545.hotplug=1", "np545.irqack=1", "np545.ic10irq=1", "np545.keepcharge=1"}
             or b"samsung,np545xla" not in (DT / "compatible").read_bytes().split(b"\0")):
         raise StopCharge("select the dedicated GPIO101 hotplug entry")
-    startup = startup or bool(args & {"np545.media=1", "np545.chargestartup=1"})
+    startup = daily or firmware_input or startup or bool(args & {"np545.media=1", "np545.chargestartup=1"})
     if sleep and not startup:
         raise StopCharge("sleep mode requires the startup policy")
     pause = None
@@ -178,10 +182,16 @@ def run(*, startup=False, sleep=False):
         if pause is not None:
             pause.ready()
         try:
-            if startup:
+            if daily:
+                from daily_charge import run_daily
+                run_daily(events, sink, chip)
+            elif startup:
                 from charge_startup import recover_startup
                 if pause is None:
-                    recover_startup(events, sink, chip)
+                    if firmware_input:
+                        recover_startup(events, sink, chip, firmware_input=True)
+                    else:
+                        recover_startup(events, sink, chip)
                 else:
                     recover_startup(events, sink, chip,
                         on_sleep=lambda *a: pause.retain(sink, chip, *a))
@@ -200,9 +210,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--startup", action="store_true", help="use the IC10 startup policy outside Latest")
     parser.add_argument("--sleep", action="store_true", help="opt into the systemd sleep handshake")
+    parser.add_argument("--firmware-input", action="store_true",
+                        help="opt into preserving the observed, already-ready 15 V firmware input")
+    parser.add_argument('--daily', action='store_true', help='opt into daily 12/15 V charging policy')
     options = parser.parse_args(argv)
     try:
-        run(startup=options.startup, sleep=options.sleep)
+        if options.daily:
+            run(startup=options.startup, sleep=options.sleep,
+                firmware_input=options.firmware_input, daily=True)
+        elif options.firmware_input:
+            run(startup=options.startup, sleep=options.sleep, firmware_input=True)
+        else:
+            run(startup=options.startup, sleep=options.sleep)
     except StopRequested as exc:
         # The optional sleep path requires its own successful resource-release
         # acknowledgement. A cancelled wait cannot stand in for that proof.

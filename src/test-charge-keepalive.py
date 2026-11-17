@@ -354,14 +354,15 @@ class HotplugTests(unittest.TestCase):
 
     def test_no_charge_during_detach_transition(self):
         sink = hp.Sink.__new__(hp.Sink)
+        known = (3, (12000 // 50) << 10 | 300)
         for raw in ("08ff1100", "09ff2400", "19ff2415"):
             with patch.object(hp, "port", return_value=dict(state_hex=raw)):
-                self.assertIsNone(sink.check((3, 0), 12000, allow_detach=True))
+                self.assertIsNone(sink.check(known, 12000, allow_detach=True))
                 with self.assertRaises(hp.StopCharge):
-                    sink.check((3, 0), 12000)
+                    sink.check(known, 12000)
         with patch.object(hp, "port", return_value=dict(state_hex="39ff2415")):
             with self.assertRaises(hp.StopCharge):
-                sink.check((3, 0), 12000, allow_detach=True)
+                sink.check(known, 12000, allow_detach=True)
 
     def test_disconnect_requires_real_state(self):
         self.assertFalse(hp.is_detached({}))

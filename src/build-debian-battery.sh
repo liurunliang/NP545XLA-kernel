@@ -3,13 +3,18 @@ set -euo pipefail
 export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
 here=$(cd "$(dirname "$0")" && pwd)
 power_only=0
-if [[ $# == 2 && $1 == --power-only ]]; then
+normal_only=0
+if [[ $# == 2 && $1 == --normal-only ]]; then
+    power_only=1
+    normal_only=1
+    out=$2
+elif [[ $# == 2 && $1 == --power-only ]]; then
     power_only=1
     out=$2
 elif [[ $# == 3 && $(dpkg --print-architecture) == arm64 ]]; then
     out=$3
 else
-    echo "Usage: $0 KERNEL_BUILD DIAG_ARTIFACTS OUTPUT_DIR | --power-only OUTPUT_DIR" >&2; exit 2
+    echo "Usage: $0 KERNEL_BUILD DIAG_ARTIFACTS OUTPUT_DIR | --power-only OUTPUT_DIR | --normal-only OUTPUT_DIR" >&2; exit 2
 fi
 mkdir -p "$out"
 out=$(realpath "$out")
@@ -73,13 +78,13 @@ install -Dm644 "$here/debian-battery/np545-pd-hotplug.service" "$hotplug/usr/lib
 mkdir -p "$hotplug/DEBIAN"
 cat > "$hotplug/DEBIAN/control" <<CONTROL
 Package: np545xla-pd-hotplug
-Version: $release-11
+Version: $release-12
 Architecture: arm64
 Maintainer: NP545XLA Linux contributors <root@localhost>
 Depends: np545xla-charge-keepalive (= $release-3)
 Description: Samsung IC10 USB-C sink reconnect trial
 CONTROL
-dpkg-deb --root-owner-group --build "$hotplug" "$out/np545xla-pd-hotplug_${release}-11_arm64.deb"
+dpkg-deb --root-owner-group --build "$hotplug" "$out/np545xla-pd-hotplug_${release}-12_arm64.deb"
 
 trace=$stage/trace
 install -Dm755 "$here/debian-battery/ic10_irq.py" "$trace/$powerlib/ic10_irq.py"
@@ -87,13 +92,13 @@ install -Dm644 "$here/debian-battery/np545-ic10-irq.service" "$trace/usr/lib/sys
 mkdir -p "$trace/DEBIAN"
 cat > "$trace/DEBIAN/control" <<CONTROL
 Package: np545xla-ic10-irq
-Version: $release-11
+Version: $release-12
 Architecture: arm64
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Depends: np545xla-pd-hotplug (= $release-11), python3-libgpiod (>= 2)
+Depends: np545xla-pd-hotplug (= $release-12), python3-libgpiod (>= 2)
 Description: Read-only IC10 GPIO edge and PD state trace for the Samsung trial
 CONTROL
-dpkg-deb --root-owner-group --build "$trace" "$out/np545xla-ic10-irq_${release}-11_arm64.deb"
+dpkg-deb --root-owner-group --build "$trace" "$out/np545xla-ic10-irq_${release}-12_arm64.deb"
 
 ack=$stage/ack
 install -Dm755 "$here/debian-battery/irq_ack.py" "$ack/$powerlib/irq_ack.py"
@@ -101,28 +106,34 @@ install -Dm644 "$here/debian-battery/np545-irq-ack.service" "$ack/usr/lib/system
 mkdir -p "$ack/DEBIAN"
 cat > "$ack/DEBIAN/control" <<CONTROL
 Package: np545xla-irq-ack
-Version: $release-10
+Version: $release-11
 Architecture: arm64
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Depends: np545xla-ic10-irq (= $release-11)
+Depends: np545xla-ic10-irq (= $release-12)
 Description: Dedicated IC10 S2MM005 interrupt acknowledgment trial
 CONTROL
-dpkg-deb --root-owner-group --build "$ack" "$out/np545xla-irq-ack_${release}-10_arm64.deb"
+dpkg-deb --root-owner-group --build "$ack" "$out/np545xla-irq-ack_${release}-11_arm64.deb"
 
 gpio=$stage/gpio
 install -Dm755 "$here/debian-battery/gpio_charge.py" "$gpio/$powerlib/gpio_charge.py"
 install -Dm644 "$here/debian-battery/charge_startup.py" "$gpio/$powerlib/charge_startup.py"
+install -Dm644 "$here/debian-battery/firmware_input.py" "$gpio/$powerlib/firmware_input.py"
+for module in daily_policy daily_input daily_charge; do
+    install -Dm644 "$here/debian-battery/$module.py" "$gpio/$powerlib/$module.py"
+done
 install -Dm644 "$here/debian-battery/np545-gpiocharge.service" "$gpio/usr/lib/systemd/system/np545-gpiocharge.service"
 mkdir -p "$gpio/DEBIAN"
 cat > "$gpio/DEBIAN/control" <<CONTROL
 Package: np545xla-gpiocharge
-Version: $release-8
+Version: $release-11
 Architecture: arm64
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Depends: np545xla-irq-ack (= $release-10)
+Depends: np545xla-irq-ack (= $release-11)
 Description: Interrupt-driven IC10 hotplug and battery charging trial
 CONTROL
-dpkg-deb --root-owner-group --build "$gpio" "$out/np545xla-gpiocharge_${release}-8_arm64.deb"
+dpkg-deb --root-owner-group --build "$gpio" "$out/np545xla-gpiocharge_${release}-11_arm64.deb"
+
+if (( normal_only )); then exit 0; fi
 
 # Installed separately; neither unit is enabled or started by package installation.
 sleep_pkg=$stage/sleep
@@ -133,10 +144,10 @@ done
 mkdir -p "$sleep_pkg/DEBIAN"
 cat > "$sleep_pkg/DEBIAN/control" <<CONTROL
 Package: np545xla-charge-sleep
-Version: $release-2
+Version: $release-5
 Architecture: arm64
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Depends: np545xla-gpiocharge (= $release-8), systemd
+Depends: np545xla-gpiocharge (= $release-11), systemd
 Description: Optional verified charge stop before sleep and fresh startup after resume
 CONTROL
-dpkg-deb --root-owner-group --build "$sleep_pkg" "$out/np545xla-charge-sleep_${release}-2_arm64.deb"
+dpkg-deb --root-owner-group --build "$sleep_pkg" "$out/np545xla-charge-sleep_${release}-5_arm64.deb"

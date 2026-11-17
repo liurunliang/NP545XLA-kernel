@@ -143,8 +143,12 @@ class StatusTests(unittest.TestCase):
                 (root / name).write_bytes(source.read_bytes())
             with patch.object(r, 'POWERLIB', root):
                 r.check_sources()
-                (root / 'gpio_charge.py').write_bytes(b'other package revision')
-                self.assertRaisesRegex(ValueError, 'gpio_charge', r.check_sources)
+                for name in ('gpio_charge.py', 'firmware_input.py', 'daily_policy.py',
+                             'daily_input.py', 'daily_charge.py'):
+                    original = (root / name).read_bytes()
+                    (root / name).write_bytes(b'other package revision')
+                    self.assertRaisesRegex(ValueError, name, r.check_sources)
+                    (root / name).write_bytes(original)
 
     def test_sleep_evidence_cannot_cross_units_or_invocations(self):
         row = self.row()

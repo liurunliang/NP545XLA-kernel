@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate payloads and real dpkg upgrade/rollback in a disposable chroot.
+"""Validate payloads and real dpkg transactions in a disposable chroot.
 
 No charging executable runs. Maintainer hooks see only a static shell and stub
 depmod/systemctl commands inside the chroot; the host service manager is unused.
@@ -56,6 +56,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('bundle', 'source', 'busybox', 'output'):
         p.add_argument('--' + name, type=Path, required=True)
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--firmware-input', action='store_true',
+                   help='validate the normal-only 15 V candidate against the Nov 13 baseline')
+    modes.add_argument('--daily-power', action='store_true',
+                       help='validate the current daily packages without old rollback payloads')
     a = p.parse_args()
     assert os.geteuid() == 0
     a.output.mkdir(parents=True, exist_ok=False)
@@ -66,10 +71,22 @@ def main():
     versions = lambda items: {'np545xla-' + n: '7.0.0-' + str(v) for n, v in items.items()}
     expected = {'rollback': versions(base), 'candidate': versions(new),
                 'optional-sleep': versions({'charge-sleep': 2})}
+    normal_only = a.firmware_input or a.daily_power
+    if normal_only:
+        base = new
+        new = {**base, 'pd-hotplug': 12, 'ic10-irq': 12, 'irq-ack': 11,
+               'gpiocharge': 9, 'power-supply': 5}
+        if a.daily_power:
+            new.update(gpiocharge=11, **{'power-supply': 7})
+        expected = ({'candidate': versions(new)} if a.daily_power else
+                    {'rollback': versions(base), 'candidate': versions(new)})
+        if a.daily_power:
+            assert not (a.bundle / 'rollback').exists()
+        assert not (a.bundle / 'optional-sleep').exists()
     payloads = {}
     for name, values in expected.items():
         payloads[name] = inspect(a.bundle / name, a.output / name, values)
-    all_versions = {**expected['candidate'], **expected['optional-sleep'],
+    all_versions = {**expected['candidate'], **expected.get('optional-sleep', {}),
                     'np545xla-battery-ro': '7.0.0-5'}
     for group, packages in payloads.items():
         available = ({**expected['rollback'], 'np545xla-battery-ro': '7.0.0-5'}
@@ -78,14 +95,20 @@ def main():
             for dependency, version in re.findall(r'(np545xla-[\w-]+) \(= ([^)]+)\)', info['depends']):
                 assert available[dependency] == version
     observer = a.source / 'probe-debian-charge.py'
-    for group in ('candidate', 'rollback'):
+    for group in expected.keys() - {'optional-sleep'}:
         reporter(a.output / group, observer)
-    for group in ('candidate', 'optional-sleep'):
+    for group in expected.keys() - {'rollback'}:
         for f in (a.output / group / 'usr/lib/np545xla-power').glob('*.py'):
             source = observer if f.name == 'np545_charge_observe.py' else a.source / 'debian-battery' / f.name
             assert f.read_bytes() == source.read_bytes(), f.name
+    if normal_only:
+        assert not list((a.output / 'candidate').rglob('*charge-sleep*'))
+        units = 'usr/lib/systemd/system'
+        for unit in (a.output / 'candidate' / units).glob('*.service'):
+            assert unit.read_bytes() == (a.source / 'debian-battery' / unit.name).read_bytes()
     module = 'usr/lib/modules/7.0.0/extra/np545_power_supply.ko'
-    assert digest(a.output / 'candidate' / module) == digest(a.output / 'rollback' / module)
+    if 'rollback' in expected:
+        assert digest(a.output / 'candidate' / module) == digest(a.output / 'rollback' / module)
     assert digest(a.output / 'candidate' / module) == '5f5a9986da4052f680ec5058ecc87b7d110cd4f3f814bda5d9bdef4e9f24b3b3'
 
     # Real package transactions with external dependencies represented in the
@@ -119,20 +142,31 @@ def main():
             actual = run('dpkg-query', '--admindir=' + str(root / 'var/lib/dpkg'),
                          '-W', '-f=${Version} ${Status}', name)
             assert actual == version + ' install ok installed', (name, actual)
-    install('01-baseline', 'rollback')
-    before = {str(f.relative_to(root)): digest(f) for f in (root / 'usr/lib').rglob('*') if f.is_file()}
-    install('02-upgrade', 'candidate')
-    install('03-optional', 'optional-sleep')
-    transaction('04-remove-optional', '-r', 'np545xla-charge-sleep')
-    install('05-rollback', 'rollback')
-    after = {str(f.relative_to(root)): digest(f) for f in (root / 'usr/lib').rglob('*') if f.is_file()}
-    assert before == after, 'rollback changed the baseline payload'
-    result = dict(passed=True, hardware_test=False, packages=payloads,
-                  candidate_and_rollback_reporter_hashes_passed=True,
-                  module_identical=True, dpkg_upgrade_and_rollback=True,
-                  optional_sleep_not_enabled=True,
-                  baseline_payload_restored_exactly=True,
-                  hook_calls=(root / 'hook-calls').read_text().splitlines())
+    if a.daily_power:
+        install('01-install-current', 'candidate')
+        install('02-reinstall-current', 'candidate')
+        result = dict(passed=True, hardware_test=False, packages=payloads,
+                      reporter_hashes_passed=True, module_identical=True,
+                      dpkg_install_and_reinstall=True, rollback_payload=False,
+                      optional_sleep_not_enabled=True, daily_power_opt_in=True)
+    else:
+        # Historical package modes retain their historical verification; current
+        # daily delivery neither requires nor executes an older package set.
+        install('01-baseline', 'rollback')
+        before = {str(f.relative_to(root)): digest(f) for f in (root / 'usr/lib').rglob('*') if f.is_file()}
+        install('02-upgrade', 'candidate')
+        if not normal_only:
+            install('03-optional', 'optional-sleep')
+            transaction('04-remove-optional', '-r', 'np545xla-charge-sleep')
+        install('05-rollback', 'rollback')
+        after = {str(f.relative_to(root)): digest(f) for f in (root / 'usr/lib').rglob('*') if f.is_file()}
+        assert before == after, 'rollback changed the baseline payload'
+        result = dict(passed=True, hardware_test=False, packages=payloads,
+                      candidate_and_rollback_reporter_hashes_passed=True,
+                      module_identical=True, dpkg_upgrade_and_rollback=True,
+                      optional_sleep_not_enabled=True, firmware_input_opt_in=a.firmware_input,
+                      daily_power_opt_in=False, baseline_payload_restored_exactly=True)
+    result['hook_calls'] = (root / 'hook-calls').read_text().splitlines()
     (a.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({k: v for k, v in result.items() if k not in ('packages', 'hook_calls')}))
 

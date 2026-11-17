@@ -49,8 +49,10 @@ def idle_sink(state):
     return state & 0xff == 0 and not (state & 0xe2000000)
 
 
-def profile(pd):
-    """Position and exact fixed 12 V / 3 A PDO from this live Source_Capabilities."""
+def profile(pd, voltage=12000):
+    """Position and exact fixed PDO; 15 V is only for explicit firmware adoption."""
+    if voltage not in (12000, 15000):
+        raise StopCharge("unsupported input profile")
     if not pd.get("requested_mV") or int(pd["state_hex"], 16) & 0xe0000000:
         raise StopCharge("unstable sink, short or reset")
     caps = bytes.fromhex(pd["caps_hex"])
@@ -59,9 +61,9 @@ def profile(pd):
         raise StopCharge("invalid source capabilities")
     for i in range(1, ((header >> 12) & 7) + 1):
         pdo = int.from_bytes(caps[4*i:4*i+4], "little")
-        if pdo >> 30 == 0 and (pdo >> 10) & 1023 == 240 and pdo & 1023 == 300:
+        if pdo >> 30 == 0 and (pdo >> 10) & 1023 == voltage // 50 and pdo & 1023 == 300:
             return i, pdo
-    raise StopCharge("source does not offer fixed 12 V / 3 A")
+    raise StopCharge(f"source does not offer fixed {voltage // 1000} V / 3 A")
 
 
 class Sink(Registers):
@@ -72,6 +74,9 @@ class Sink(Registers):
         super().__init__("ic10", 0x33)
 
     def check(self, known, voltage, *, allow_detach=False):
+        target = ((known[1] >> 10) & 1023) * 50
+        if target not in (12000, 15000) or voltage not in (5000, target):
+            raise StopCharge("unsupported input profile or contract")
         try:
             pd = port("ic10")
         except OSError as exc:
@@ -81,8 +86,12 @@ class Sink(Registers):
         state = int(pd["state_hex"], 16)
         if allow_detach and not state & 0xe2000000 and (idle_sink(state) or not pd.get("requested_mV")):
             return None
-        if (profile(pd) != known or pd["requested_mV"] != voltage or pd["requested_mA"] != 3000
-                or (voltage == 12000 and pd["selected_pdo"] != known[0])):
+        if target == 15000 and (pd.get("stable_state") is not True
+                or pd.get("attached") is not True or pd.get("source") is not False
+                or pd.get("pd_state") != 21 or state & 0xe2000000):
+            raise StopCharge("firmware input is no longer a stable sink contract")
+        if (profile(pd, target) != known or pd["requested_mV"] != voltage or pd["requested_mA"] != 3000
+                or (voltage == target and pd["selected_pdo"] != known[0])):
             raise StopCharge("source, selected contract or role changed")
         lp = self.word(0x60)
         end = self.word(0x20)
@@ -93,6 +102,8 @@ class Sink(Registers):
         return pd
 
     def select(self, known):
+        if ((known[1] >> 10) & 1023) * 50 != 12000:
+            raise StopCharge("only the verified 12 V negotiation may be requested")
         with pd_mailbox(self):
             self.check(known, 5000)
             # Samsung EmuEC: select PDO then enter PE_SNK_Select_Capability.
@@ -213,17 +224,22 @@ def contract(voltage):
 
 
 def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, voltage=FIRMWARE_MV,
-                        on_full=None, on_sleep=None):
+                        on_full=None, on_sleep=None, input_voltage=12000,
+                        preserve_input=False, input_proof=None):
     # The startup policy can also take over the measured firmware-started
     # charge. All other callers still require a zero target after a replug.
     if voltage not in FIRMWARE_CHARGE or initial_current not in (0, FIRMWARE_CHARGE[voltage]):
         raise StopCharge("unknown initial charge target")
+    if (input_voltage not in (12000, 15000)
+            or (input_voltage == 15000 and not preserve_input)
+            or (preserve_input and on_sleep is not None)):
+        raise StopCharge("unsupported input takeover or sleep combination")
     if wait is None:
         wait = stopping.wait
     switch_owned = False
     charge_owned = False
     try:
-        sink.check(known, 12000)
+        sink.check(known, input_voltage)
         initial_full = False
         try:
             pack_target(pack(), starting=initial_current == 0)
@@ -235,17 +251,19 @@ def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, volt
         present = chip.input_present()
         enabled = sink.switches()
         log("input-before", ac=present, consumer=enabled)
+        if preserve_input and (not present or not enabled):
+            raise StopCharge("firmware input path is not already enabled")
         if initial_current and (not present or not enabled):
             raise StopCharge("firmware charge has no verified input path")
         if not enabled:
             if present:
                 raise StopCharge("BQ already supplied through a different path")
             chip.limit_input(voltage=voltage)
-            sink.check(known, 12000)
+            sink.check(known, input_voltage)
             switch_owned = True
             sink.consumer(True)
         wait_for("BQ adapter present", chip.input_present, 4)
-        if initial_current:
+        if initial_current or preserve_input:
             chip.check_limits()
         else:
             chip.limit_input(voltage=voltage)
@@ -261,7 +279,7 @@ def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, volt
                 return
         while not stopping.is_set():
             try:
-                if sink.check(known, 12000, allow_detach=True) is None:
+                if sink.check(known, input_voltage, allow_detach=True) is None:
                     return
             except OSError as exc:
                 if exc.errno in (errno.ENXIO, errno.EREMOTEIO):
@@ -301,7 +319,7 @@ def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, volt
                 chip.set_current(ma)
                 if last is None:
                     began = now
-                log("refresh", ac=True, readback_mA=ma, **battery)
+                log("refresh", ac=True, readback_mA=ma, **(input_proof or {}), **battery)
                 expected, last = ma, now
             if wait(1):
                 return
@@ -313,7 +331,7 @@ def charge_after_replug(sink, chip, known, wait=None, *, initial_current=0, volt
                 chip.set_current(0)
                 log("stop", readback_mA=0)
             if clean_exit and on_sleep is not None:
-                keep_input = on_sleep(known, 12000, voltage)
+                keep_input = on_sleep(known, input_voltage, voltage)
         finally:
             # Never send a switch command to a port which has changed roles.
             pd = poll_port() if switch_owned and not keep_input else {}

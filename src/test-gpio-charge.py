@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import gpio_charge as gc
 import charge_startup as cs
+import daily_charge as dc
 
 
 class InterruptTests(unittest.TestCase):
@@ -68,7 +69,7 @@ class InterruptTests(unittest.TestCase):
 
 class EntryTests(unittest.TestCase):
     def test_latest_and_explicit_startup_preserve_the_legacy_entry(self):
-        for mode in ("legacy", "latest", "cmdline", "argument"):
+        for mode in ("legacy", "latest", "cmdline", "argument", "firmware", "daily"):
             startup = mode != "legacy"
             with self.subTest(mode=mode), TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
@@ -98,9 +99,16 @@ class EntryTests(unittest.TestCase):
                 stack.enter_context(patch.object(gc.trace, "log"))
                 stack.enter_context(patch.object(gc.trace, "counts", return_value={}))
                 stack.enter_context(patch.object(gc.trace, "lines", return_value={101: "released"}))
-                gc.run(startup=mode == "argument")
-                if startup:
-                    startup_run.assert_called_once_with(events, sink, chip)
+                daily_run = stack.enter_context(patch.object(dc, 'run_daily'))
+                gc.run(startup=mode == "argument", firmware_input=mode == "firmware", daily=mode == 'daily')
+                if mode == 'daily':
+                    daily_run.assert_called_once_with(events, sink, chip)
+                    startup_run.assert_not_called()
+                    legacy_boot.assert_not_called()
+                    legacy_run.assert_not_called()
+                elif startup:
+                    extra = {"firmware_input": True} if mode == "firmware" else {}
+                    startup_run.assert_called_once_with(events, sink, chip, **extra)
                     legacy_boot.assert_not_called()
                     legacy_check.assert_not_called()
                     legacy_run.assert_not_called()
@@ -109,6 +117,25 @@ class EntryTests(unittest.TestCase):
                     legacy_boot.assert_called_once_with()
                     legacy_check.assert_called_once_with(sink, chip, known)
                     legacy_run.assert_called_once_with(events, sink, chip, known)
+
+    def test_firmware_cli_is_explicit_and_cannot_be_combined_with_sleep(self):
+        with patch.object(gc, 'run') as run:
+            self.assertEqual(gc.main(['--firmware-input']), 0)
+            run.assert_called_once_with(startup=False, sleep=False, firmware_input=True)
+        with patch.object(gc, 'Path') as path:
+            with self.assertRaisesRegex(gc.StopCharge, 'sleep'):
+                gc.run(firmware_input=True, sleep=True)
+            path.assert_not_called()
+
+    def test_daily_cli_is_explicit_and_preserves_sleep_boundary(self):
+        with patch.object(gc, 'run') as run:
+            self.assertEqual(gc.main(['--daily']), 0)
+            run.assert_called_once_with(startup=False, sleep=False, firmware_input=False, daily=True)
+        for options in ({'sleep': True}, {'firmware_input': True}):
+            with patch.object(gc, 'Path') as path:
+                with self.assertRaisesRegex(gc.StopCharge, 'daily mode'):
+                    gc.run(daily=True, **options)
+                path.assert_not_called()
 
     def test_cancel_is_success_only_outside_sleep_and_cleanup_faults_stay_failed(self):
         stop = gc.stopping.__class__()

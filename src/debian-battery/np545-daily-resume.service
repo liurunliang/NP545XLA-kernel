@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart daily charging after the suspend job has completed
+After=systemd-suspend.service suspend.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl start --no-block np545-gpiocharge.service np545-power-supply.service

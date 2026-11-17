@@ -119,6 +119,21 @@ int main(void)
 	send_report(fd, &r);
 	value("constant_charge_current", "1024000\n");
 	value("voltage_max", "12000000\n");
+	/* Firmware PD budget and the preserved BQ input limit are distinct. */
+	r.voltage_max_uv = 15000000;
+	r.input_limit_ua = 2300000;
+	r.charge_voltage_uv = 8760000;
+	send_report(fd, &r);
+	value("online", "1\n");
+	value("voltage_max", "15000000\n");
+	value("current_max", "3000000\n");
+	value("input_current_limit", "2300000\n");
+	value("constant_charge_current", "1024000\n");
+	value("constant_charge_voltage", "8760000\n");
+	r.charge_current_ua = 0;
+	send_report(fd, &r);
+	value("online", "1\n");
+	value("constant_charge_current", "0\n");
 	memset(&r, 0, sizeof(r)); r.version = 1; r.valid = 1;
 	send_report(fd, &r);
 	value("online", "0\n");
