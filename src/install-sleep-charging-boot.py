@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Paired boot entry: check/install/arm only; never reboot or suspend."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def command(*args,env=None):return subprocess.check_output(args,text=True,env=env).strip()
+def publish(source,target):
+    target.parent.mkdir(parents=True,exist_ok=True)
+    tmp=target.with_name(target.name+'.new')
+    if tmp.exists() or tmp.is_symlink():raise ValueError('unfinished destination: '+str(tmp))
+    with source.open('rb') as inp,tmp.open('xb') as out:
+        shutil.copyfileobj(inp,out);out.flush();os.fsync(out.fileno())
+    assert digest(tmp)==digest(source)
+    tmp.replace(target)
+    subprocess.run(['sync','-f',str(target)],check=True)
+    assert digest(target)==digest(source)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=('check','install','arm'));p.add_argument('--bundle',type=Path,required=True)
+    a=p.parse_args();b=a.bundle.resolve();assert os.geteuid()==0
+    meta=json.loads((b/'metadata.json').read_text())
+    env_name=meta.get('env_name','np545-sleepcharge.env')
+    env_key=meta.get('env_key','np545_sleepcharge_once')
+    assert re.fullmatch(r'np545-[a-z]+\.env',env_name)
+    assert re.fullmatch(r'np545_[a-z]+_once',env_key)
+    runtime=meta.get('runtime_files',{})
+    for source,target in runtime.items():
+        assert target.startswith('/usr/lib/np545xla-sleep-maintenance/'+meta['image']+'/') or target=='/etc/systemd/system/np545-kernel-charge.service.d/95-sleep-maintenance.conf'
+        assert '..' not in Path(target).parts and '..' not in Path(source).parts
+        assert not Path(source).is_absolute()
+        assert not Path(target).exists() or digest(Path(target))==digest(b/source)
+    for line in (b/'SHA256SUMS').read_text().splitlines():
+        sha,name=line.split('  ',1);assert re.fullmatch('[a-f0-9]{64}',sha)
+        path=Path(name);assert not path.is_absolute() and '..' not in path.parts
+        assert digest(b/path)==sha,name
+    assert command('uname','-r')=='7.0.0'
+    assert Path('/sys/class/dmi/id/product_name').read_text().strip()=='Galaxy Book Go 5G'
+    assert digest(Path('/sys/kernel/notes'))==meta['before_kernel_notes_sha256']
+    assert command('findmnt','-no','UUID','/')=='aeb13805-ba45-4385-8a98-067b839ca579'
+    root=command('findmnt','-no','SOURCE','/');disk=command('lsblk','-ndo','PKNAME',root)
+    assert command('lsblk','-ndo','TRAN','/dev/'+disk)=='usb'
+    rows=command('lsblk','-nrpo','NAME,PARTTYPE','/dev/'+disk).splitlines()
+    esp=[s.split()[0] for s in rows if s.endswith('c12a7328-f81f-11d2-ba4b-00a0c93ec93b')];assert len(esp)==1
+    assert command('blkid','-s','UUID','-o','value',esp[0])=='9C9B-A87D'
+    assert command('lsblk','-ndro','PARTN',esp[0])=='2' and command('lsblk','-ndro','PARTN',root)=='3'
+    env=dict(os.environ,LD_LIBRARY_PATH=str(b/'tool-libs'))
+    def grub(*args):return command(str(b/'tools/grub-editenv'),*map(str,args),env=env)
+    for variant,key in (('original','base_efi'),('trial','trial_efi')):
+        assert digest(b/(variant+'.EFI'))==meta[key]
+    assert digest(b/'Image')==meta['image']
+    assert (b/'Image.sum').read_text()==meta['image']+'  '+meta['image_path']+'\n'
+    sleep_before={n:os.readlink('/etc/systemd/system/'+n+'.target') if os.path.islink('/etc/systemd/system/'+n+'.target') else None for n in ('sleep','suspend','hibernate','hybrid-sleep','suspend-then-hibernate')}
+    with open('/run/np545-daily-boot.lock','w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert subprocess.run(['findmnt','-rn','-S',esp[0]],stdout=subprocess.DEVNULL).returncode!=0
+        m=Path(tempfile.mkdtemp(prefix='np545-sleepcharge-',dir='/run'));mounted=False
+        try:
+            subprocess.run(['mount','-t','vfat','-o','ro,nosuid,nodev,noexec',esp[0],str(m)],check=True);mounted=True
+            loader=m/'EFI/BOOT/BOOTAA64.EFI';flag=m/'boot'/env_name
+            assert digest(m/('boot/daily-media-'+meta['dt']+'.dtb'))==meta['dt']
+            if a.action in ('check','install'):
+                assert digest(loader)==meta['base_efi']
+                assert not flag.exists()
+                assert shutil.disk_usage(m).free>2*(b/'trial.EFI').stat().st_size+1048576
+            else:
+                assert digest(loader)==meta['trial_efi']
+                assert digest(Path(meta['image_path']))==meta['image']
+                assert digest(m/meta['checksum_path'].lstrip('/'))==digest(b/'Image.sum')
+            for f in (m/'boot').glob('np545-*.env'):
+                assert re.fullmatch(r'np545_[a-z0-9]+_once=0',grub(f,'list')),str(f)
+            if a.action!='check':
+                subprocess.run(['mount','-o','remount,rw',str(m)],check=True)
+                if a.action=='install':
+                    image=Path(meta['image_path']);assert not image.exists() or digest(image)==meta['image']
+                    publish(b/'Image',image);publish(b/'Image.sum',m/meta['checksum_path'].lstrip('/'))
+                    temporary=flag.with_name(flag.name+'.new');assert not temporary.exists()
+                    grub(temporary,'create');grub(temporary,'set',env_key+'=0')
+                    subprocess.run(['sync','-f',str(temporary)],check=True);temporary.replace(flag)
+                    for source,target in runtime.items():publish(b/source,Path(target))
+                    if runtime:subprocess.run(['systemctl','daemon-reload'],check=True)
+                    publish(b/'trial.EFI',loader)
+                else:
+                    grub(flag,'set',env_key+'=1')
+                subprocess.run(['sync','-f',str(m)],check=True)
+                subprocess.run(['umount',str(m)],check=True);mounted=False
+                subprocess.run(['mount','-t','vfat','-o','ro,nosuid,nodev,noexec',esp[0],str(m)],check=True);mounted=True
+                assert digest(loader)==meta['trial_efi']
+                assert digest(Path(meta['image_path']))==meta['image']
+                assert digest(m/meta['checksum_path'].lstrip('/'))==digest(b/'Image.sum')
+                assert grub(flag,'list')==env_key+'='+('1' if a.action=='arm' else '0')
+            if a.action!='check':
+                for source,target in runtime.items():assert digest(Path(target))==digest(b/source)
+            assert sleep_before=={n:os.readlink('/etc/systemd/system/'+n+'.target') if os.path.islink('/etc/systemd/system/'+n+'.target') else None for n in sleep_before}
+            print(json.dumps(dict(action=a.action,verified=True,efi_sha256=digest(loader),sleep_masks=sleep_before,rtc_loaded=False,rebooted=False)))
+        finally:
+            if mounted:subprocess.run(['umount',str(m)],check=True)
+            m.rmdir()
+
+if __name__=='__main__':main()

@@ -57,6 +57,7 @@ static int set_current(struct nc_controller *c, int ma)
 int nc_stop(struct nc_controller *c)
 {
 	int ret = 0, raw;
+	c->sleeping = false;
 	if (c->owned) {
 		raw = bq(c, 0x14);
 		/* A failed read also requires a stop attempt. */
@@ -308,7 +309,7 @@ static int idle_input(struct nc_controller *c)
 	c->valid = true;
 	return 0;
 }
-static int tick(struct nc_controller *c, bool irq_detach)
+static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refresh)
 {
 	struct nc_pd pd;
 	int ret, ac, sw, target;
@@ -342,7 +343,7 @@ static int tick(struct nc_controller *c, bool irq_detach)
 	}
 	if (c->deadline && now >= c->deadline)
 		return -ETIMEDOUT;
-	if (c->ticked && now - c->last_tick > 10000) {
+	if (c->ticked && (now < c->last_tick || now - c->last_tick > max_gap)) {
 		TRY(nc_stop(c)); c->recovering = true; c->good = 0;
 	}
 	c->ticked = true; c->last_tick = now;
@@ -382,7 +383,7 @@ static int tick(struct nc_controller *c, bool irq_detach)
 		if (!c->positive && now - c->began >= 10000)
 			return -ENODATA;
 	}
-	if (target != c->target || (target && (!c->last_write || now - c->last_write >= 45000))) {
+	if (target != c->target || (target && (refresh || !c->last_write || now - c->last_write >= 45000))) {
 		if (target) {
 			TRY(nc_validate(&c->sample, c->ops->now(c->ctx)));
 			TRY(same_pd(c, c->pd.mv)); TRY(settings(c, false));
@@ -399,9 +400,9 @@ static int tick(struct nc_controller *c, bool irq_detach)
 	c->state = state; c->stamp = c->ops->now(c->ctx); c->valid = true;
 	return 0;
 }
-int nc_step(struct nc_controller *c, bool irq_detach)
+static int run_step(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refresh)
 {
-	int ret = tick(c, irq_detach), stopped;
+	int ret = tick(c, irq_detach, max_gap, refresh), stopped;
 	if (!ret)
 		return 0;
 	c->valid = false;
@@ -412,6 +413,69 @@ int nc_step(struct nc_controller *c, bool irq_detach)
 	}
 	c->fault = ret; c->state = NC_FAULT;
 	return stopped ? stopped : ret;
+}
+int nc_step(struct nc_controller *c, bool irq_detach)
+{
+	if (c->sleeping)
+		return -EBUSY;
+	return run_step(c, irq_detach, 10000, false);
+}
+static bool sleep_ready(struct nc_controller *c)
+{
+	if (!c->valid || !c->adopted || !c->pd.ready || c->fault || c->recovering)
+		return false;
+	switch (c->state) {
+	case NC_CHARGING: case NC_COLD: case NC_WARM: case NC_FULL:
+	case NC_LIMIT: case NC_THERMAL: case NC_REQUEST: case NC_QUALIFY:
+		return true;
+	default:
+		return false;
+	}
+}
+int nc_sleep_prepare(struct nc_controller *c)
+{
+	int ret;
+
+	if (c->sleeping)
+		return -EBUSY;
+	/* Fresh SBS, unchanged PD and input settings, then refresh the watchdog. */
+	ret = run_step(c, false, 10000, true);
+	if (ret || !sleep_ready(c)) {
+		int stopped = nc_stop(c);
+		return stopped ? stopped : ret ? ret : -EAGAIN;
+	}
+	c->sleeping = true;
+	c->sleep_deadline = c->ops->now(c->ctx) + NC_SLEEP_MAX_GAP_MS;
+	return 0;
+}
+int nc_sleep_service(struct nc_controller *c, bool irq_detach)
+{
+	u64 now = c->ops->now(c->ctx);
+	int ret, stopped;
+
+	if (!c->sleeping)
+		return -EINVAL;
+	/* Do not refresh hardware after a missed maintenance deadline. */
+	if (now < c->last_tick || now > c->sleep_deadline) {
+		stopped = nc_stop(c);
+		c->valid = false;
+		c->fault = -ETIMEDOUT;
+		c->state = NC_FAULT;
+		return stopped ? stopped : c->fault;
+	}
+	ret = run_step(c, irq_detach, NC_SLEEP_MAX_GAP_MS, true);
+	if (ret || !sleep_ready(c)) {
+		stopped = nc_stop(c);
+		return stopped ? stopped : ret ? ret : -EAGAIN;
+	}
+	c->sleep_deadline = c->ops->now(c->ctx) + NC_SLEEP_MAX_GAP_MS;
+	return 0;
+}
+int nc_sleep_finish(struct nc_controller *c, bool irq_detach)
+{
+	int ret = nc_sleep_service(c, irq_detach);
+	c->sleeping = false;
+	return ret;
 }
 int nc_suspend(struct nc_controller *c)
 {

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Separate test disk: real GRUB selection/env writes; fake handoff never boots Linux.
+set -euo pipefail
+export PATH="/usr/sbin:/sbin:$PATH"
+[[ $# == 3 && ! -e $3 ]]
+here=$(cd "$(dirname "$0")" && pwd)
+boot=$(realpath "$1") dt=$(realpath "$2") out=$(realpath -m "$3")
+mkdir -p "$out"
+cp "$boot/trial-menu" "$out/menu"
+cat >> "$out/menu" <<'GRUB'
+function bt_enable_prepare {
+    search --no-floppy --file --set=root /boot/np545-sleepcharge.env
+}
+function sleepcharge_prepare {
+    search --no-floppy --file --set=root /boot/np545-sleepcharge.env
+}
+function rtc_probe_boot {
+    echo "NSLEEP_PROBE_ENTRY=${diag_entry}"
+    for arg in "$@"; do echo "NSLEEP_ARG=$arg"; done
+    echo NSLEEP_PROBE_END
+    while test 1 = 1; do sleep 1; done
+}
+function bt_enable_boot { rtc_probe_boot "$@"; }
+function sleepcharge_boot { rtc_probe_boot "$@"; }
+set timeout=0
+GRUB
+prefix=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("prefix","sleepcharge"))' "$boot/metadata.json")
+if [[ $prefix != sleepcharge ]]; then
+    python3 - "$out/menu" "$prefix" <<'PYCODE'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]);s=p.read_text();start=s.rindex('function bt_enable_prepare {')
+s=s[:start]+s[start:].replace('sleepcharge',sys.argv[2]);p.write_text(s)
+PYCODE
+fi
+bash "$here/build-daily-efi.sh" --config-ext4-once "$out/menu" "$out/probe.EFI"
+truncate -s 64M "$out/test.img"
+mkfs.vfat -F 16 "$out/test.img"
+mmd -i "$out/test.img" ::/EFI ::/EFI/BOOT ::/boot
+mcopy -i "$out/test.img" "$out/probe.EFI" ::/EFI/BOOT/BOOTAA64.EFI
+mcopy -i "$out/test.img" "$dt" ::/boot/daily-media-2661562ea2c05e2548a1cbb74cf0c70996d0aa31c9d9ce03c94225f9c51a1a25.dtb
+grub-editenv "$out/once.env" create
+grub-editenv "$out/once.env" set "np545_${prefix}_once=1"
+mcopy -i "$out/test.img" "$out/once.env" "::/boot/np545-${prefix}.env"

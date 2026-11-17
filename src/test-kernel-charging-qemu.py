@@ -7,6 +7,9 @@ import json
 import re
 from pathlib import Path
 import subprocess
+import sys
+
+sys.dont_write_bytecode = True
 
 spec = importlib.util.spec_from_file_location('cpio', Path(__file__).with_name('test-power-supply-qemu.py'))
 cpio = importlib.util.module_from_spec(spec); spec.loader.exec_module(cpio)
@@ -107,15 +110,77 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
+SLEEP_INIT = r'''#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "NC_KERNEL_NOTES_SHA256=$(sha256sum /sys/kernel/notes | cut -d' ' -f1)"
+fail() { echo "NC_QEMU_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
+trap 'fail unexpected_exit' EXIT
+set -e
+case_id=@CASE@
+insmod /np545_battery.ko
+insmod /np545_charge_sim.ko sleep_case=$case_id
+insmod /np545_charger.ko
+p=/sys/class/power_supply/np545-usb-c
+s=/sys/devices/platform/np545-charge-sim
+c=/sys/devices/platform/np545-charger
+m=/sys/module/np545_charge_sim/parameters
+sleep 3
+[ "$(cat "$p/online")" = 1 ] || fail initial_online
+if [ "$case_id" = 2 ]; then
+    [ "$(cat "$p/constant_charge_current")" = 0 ] || fail initial_full
+    [ "$(cat "$p/voltage_max")" = 12000000 ] || fail initial_12v
+else
+    [ "$(cat "$p/constant_charge_current")" = 1024000 ] || fail initial_current
+fi
+r=/sys/class/rtc/rtc0
+echo enabled > "$r/device/power/wakeup"
+echo s2idle > /sys/power/mem_sleep
+# Direct write mirrors the ordinary desktop/systemd sleep entry.
+echo mem > /sys/power/state
+[ "$(cat "$m/sleep_suspend")" = 1 ] || fail repeated_normal_suspend
+[ "$(cat "$m/sleep_resume")" = 1 ] || fail repeated_normal_resume
+[ "$(cat "$m/sleep_target_errors")" = 0 ] || fail charge_stopped_in_sleep
+case "$case_id" in
+    1) rounds=3;;
+    2) rounds=4;;
+    *) rounds=1;;
+esac
+[ "$(cat "$m/sleep_early")" = "$rounds" ] || fail wrong_round_count
+if [ "$case_id" = 3 ]; then
+    grep -q fault-latched "$c/control_state" || fail missing_fault
+    grep -q 'target=0' "$s/registers" || fail fault_did_not_stop
+    [ "$(cat "$m/sleep_zero_writes")" = 1 ] || fail fault_stop_count
+else
+    [ "$(cat "$m/sleep_zero_writes")" = 0 ] || fail intermediate_stop
+    [ "$(cat "$p/constant_charge_current")" = 1024000 ] || fail final_current
+fi
+grep -q 'option_writes=0 selections=0' "$s/registers" || fail firmware_parameters_rewritten
+[ -z "$(cat "$r/wakealarm")" ] || fail leftover_alarm
+cat "$s/registers"
+echo "NC_SLEEP_CASE_PASS case=$case_id rounds=$rounds"
+rmmod np545_charger
+rmmod np545_charge_sim
+rmmod np545_battery
+echo NC_QEMU_PASS
+trap - EXIT
+poweroff -f
+while :; do sleep 1; done
+'''
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--qemu',default='qemu-system-aarch64')
+    p.add_argument('--sleep-case',type=int,choices=(1,2,3,4))
     p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
     a=p.parse_args(); a.output.mkdir(parents=True,exist_ok=False)
     files={'bin/busybox':a.busybox}
     for name in ('np545_battery','np545_charge_sim','np545_charger'):files[name+'.ko']=a.modules/(name+'.ko')
-    cpio.INIT=INIT
+    cpio.INIT=SLEEP_INIT.replace('@CASE@',str(a.sleep_case)) if a.sleep_case else INIT
     if a.no_pm:
         cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
     ramdisk=a.output.resolve()/'test.cpio';ramdisk.write_bytes(cpio.archive(files))
@@ -149,6 +214,9 @@ def main():
         assert not any(s in trace for s in ('NC_QEMU_FAIL','BUG:','WARNING:','Oops:')),trace[-6000:]
         result['kernel_notes_sha256']=re.search(r'NC_KERNEL_NOTES_SHA256=([a-f0-9]{64})', trace).group(1)
         result['pm_tested']=not a.no_pm
+        result['sleep_case']=a.sleep_case
+        if a.sleep_case:
+            assert f'NC_SLEEP_CASE_PASS case={a.sleep_case}' in trace,trace[-6000:]
         result['passed']=True
     finally:
         (a.output/'result.json').write_text(json.dumps(result,indent=2)+'\n')

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Real s2idle/RTC maintenance cycles and competing wakeups, in QEMU only."""
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+spec = importlib.util.spec_from_file_location('cpio', Path(__file__).with_name('test-power-supply-qemu.py'))
+cpio = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cpio)
+INIT = r'''#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+fail() { echo "NS_PM_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
+trap 'fail unexpected_exit' EXIT
+set -e
+r=/sys/class/rtc/rtc0
+echo enabled > "$r/device/power/wakeup"
+echo s2idle > /sys/power/mem_sleep
+for scenario in 0 1 2 3 4 5 6; do
+    insmod /test.ko scenario="$scenario"
+    p=/sys/module/np545_sleep_pm_test/parameters
+    # Cover ordinary systemd-style direct state writes and pre-saved counts.
+    if [ $((scenario % 2)) = 1 ]; then
+        count=$(cat /sys/power/wakeup_count)
+        echo "$count" > /sys/power/wakeup_count
+    fi
+    echo "NS_PM_ENTER scenario=$scenario"
+    echo mem > /sys/power/state
+    [ "$(cat "$p/begins")" = 1 ] || fail "begin scenario=$scenario"
+    [ "$(cat "$p/suspends")" = 1 ] || fail normal_suspend_repeated
+    [ "$(cat "$p/resumes")" = 1 ] || fail normal_resume_repeated
+    [ "$(cat "$p/ends")" = 1 ] || fail incomplete_end
+    [ "$(cat "$p/declined")" = 0 ] || fail unexpected_decline
+    [ "$(cat "$p/errors")" = 0 ] || fail callback_order
+    case "$scenario" in
+        0) want=3; early=3;;
+        3|4) want=1; early=1;;
+        *) want=0; early=1;;
+    esac
+    [ "$(cat "$p/cycles")" = "$want" ] || fail "cycles scenario=$scenario got=$(cat "$p/cycles")"
+    [ "$(cat "$p/early")" = "$early" ] || fail "early scenario=$scenario"
+    [ -z "$(cat "$r/wakealarm")" ] || fail alarm_left_enabled
+    echo "NS_PM_OK scenario=$scenario cycles=$want"
+    rmmod np545_sleep_pm_test
+done
+echo NS_PM_PASS
+trap - EXIT
+poweroff -f
+while :; do sleep 1; done
+'''
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ('image', 'module', 'busybox', 'output'):
+        p.add_argument('--'+name, type=Path, required=True)
+    p.add_argument('--qemu', default='qemu-system-aarch64')
+    a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=False)
+    cpio.INIT = INIT
+    ramdisk = a.output.resolve()/'test.cpio'
+    ramdisk.write_bytes(cpio.archive({'bin/busybox': a.busybox, 'test.ko': a.module}))
+    serial = a.output.resolve()/'serial.log'
+    command = [a.qemu, '-nodefaults', '-machine', 'virt,acpi=off,gic-version=3',
+        '-accel', 'hvf', '-cpu', 'host', '-m', '768', '-smp', '2', '-display', 'none',
+        '-monitor', 'none', '-nic', 'none', '-no-reboot',
+        '-rtc', 'base=2026-11-17T00:00:00,clock=host', '-serial', 'file:'+str(serial),
+        '-kernel', str(a.image.resolve()), '-initrd', str(ramdisk),
+        '-append', 'console=ttyAMA0,115200 rdinit=/init loglevel=7 panic=1']
+    result = dict(passed=False, physical_hardware=False,
+        image_sha256=hashlib.sha256(a.image.read_bytes()).hexdigest(),
+        module_sha256=hashlib.sha256(a.module.read_bytes()).hexdigest(), command=command)
+    try:
+        with (a.output/'qemu.log').open('w') as log:
+            run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=100)
+        trace = serial.read_text(errors='replace'); result['exit'] = run.returncode
+        assert run.returncode == 0 and 'NS_PM_PASS' in trace, trace[-7000:]
+        assert not any(x in trace for x in ('NS_PM_FAIL', 'BUG:', 'WARNING:', 'Oops:')), trace[-7000:]
+        results = re.findall(r'NS_PM_OK scenario=(\d+) cycles=(\d+)', trace)
+        assert results == [('0','3'), ('1','0'), ('2','0'), ('3','1'), ('4','1'), ('5','0'), ('6','0')], results
+        assert trace.count('PM: suspend entry (s2idle)') == 7
+        assert trace.count('PM: suspend exit') == 7
+        result.update(passed=True, cases=[dict(scenario=int(s), cycles=int(c)) for s,c in results],
+                      normal_device_resume_once_per_session=True, alarm_cleared=True)
+    finally:
+        (a.output/'result.json').write_text(json.dumps(result, indent=2)+'\n')
+    print(json.dumps(result))
+
+if __name__ == '__main__':
+    main()

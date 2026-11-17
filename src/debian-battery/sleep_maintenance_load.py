@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Load paired modules only in the explicit sleep-maintenance boot entry."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    if 'np545.sleepcharge=1' not in Path('/proc/cmdline').read_text().split():
+        return
+    bundle = Path(__file__).resolve().parent
+    meta = json.loads((bundle/'runtime.json').read_text())
+    if digest(Path('/sys/kernel/notes')) != meta['kernel_notes_sha256']:
+        raise RuntimeError('sleep-maintenance kernel does not match this module set')
+    limit_file = Path('/etc/np545-daily-power/charge-limit')
+    limit = int(limit_file.read_text()) if limit_file.exists() else 100
+    if limit not in (80, 100):
+        raise ValueError('invalid persistent charge limit')
+    for item in meta['modules']:
+        module = bundle/item['file']
+        if digest(module) != item['sha256']:
+            raise RuntimeError('module file changed: '+item['file'])
+        sysmodule = Path('/sys/module')/item['name']
+        if not sysmodule.exists():
+            args = ['insmod', str(module)]
+            if item['name'] == 'np545_charger':
+                args.append('charge_limit='+str(limit))
+            subprocess.run(args, check=True, timeout=20)
+        if digest(sysmodule/'notes/.note.gnu.build-id') != item['note_sha256']:
+            raise RuntimeError('loaded module differs: '+item['name'])
+    if not Path('/sys/devices/platform/np545-charger/driver').exists():
+        raise RuntimeError('sleep-maintenance charger did not bind')
+    print(json.dumps(dict(sleep_maintenance_modules=True, automatic_suspend=False,
+                         kernel_notes_sha256=meta['kernel_notes_sha256'])))
+
+
+if __name__ == '__main__':
+    main()

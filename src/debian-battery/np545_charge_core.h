@@ -12,6 +12,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
+#define NC_SLEEP_INTERVAL_MS 30000U
+#define NC_SLEEP_MAX_GAP_MS 60000U
+
 struct nc_sample {
 	int flags, capacity, temp, voltage_mv, current_ma, charge_mah;
 	int request_ma, request_mv;
@@ -52,8 +55,8 @@ struct nc_controller {
 	int limit, target, voltage, input_raw, fault, stop_error, failures, good;
 	int last_pd_error;
 	u32 last_pd_state;
-	bool owned, adopted, requested, positive, recovering, valid, ticked;
-	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp;
+	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping;
+	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
 };
 int nc_validate(const struct nc_sample *s, u64 now);
 int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
@@ -65,6 +68,12 @@ int nc_ack(struct nc_controller *c, bool *detached);
 int nc_init(struct nc_controller *c, const struct nc_ops *ops, void *ctx);
 int nc_step(struct nc_controller *c, bool detached);
 int nc_stop(struct nc_controller *c);
+/* Called with the same controller lock, only while all I2C buses are available.
+ * The PM coordinator must schedule a wake within NC_SLEEP_INTERVAL_MS.
+ */
+int nc_sleep_prepare(struct nc_controller *c);
+int nc_sleep_service(struct nc_controller *c, bool detached);
+int nc_sleep_finish(struct nc_controller *c, bool detached);
 int nc_suspend(struct nc_controller *c);
 void nc_resume(struct nc_controller *c);
 #endif

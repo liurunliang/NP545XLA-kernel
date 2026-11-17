@@ -1,0 +1,369 @@
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -604,4 +604,35 @@
+ void dpm_save_failed_dev(const char *name);
+ void dpm_save_failed_step(enum suspend_stat_step step);
+ 
++
++struct device;
++/* A single board participant. Callbacks run with userspace frozen, after
++ * normal device suspend, and with noirq/early devices resumed between cycles.
++ * No callback may access a supplier requiring its normal resume callback.
++ * Registration/unregistration serialize with system sleep; unregister before
++ * freeing any callback state. begin() must stop its hardware if it declines.
++ */
++struct s2idle_maintenance_ops {
++	bool (*begin)(void *data);
++	bool (*again)(void *data);
++	int (*end)(void *data, bool resuming);
++	const char *rtc_name;
++	unsigned int period_seconds;
++	void *data;
++};
++struct pm_maintenance_wakeup {
++	struct device *dev;
++	unsigned int irq, count;
++	unsigned long events;
++};
++int pm_maintenance_enable_events(void);
++int s2idle_register_maintenance(const struct s2idle_maintenance_ops *ops);
++void s2idle_unregister_maintenance(const struct s2idle_maintenance_ops *ops);
++/* A token represents one completed event from one wakeup source and one IRQ.
++ * It never permits clearing another IRQ, pending event or simultaneous wake.
++ */
++bool pm_maintenance_checkpoint(struct pm_maintenance_wakeup *token,
++			       struct device *dev, unsigned int irq);
++bool pm_maintenance_consume(struct pm_maintenance_wakeup *token);
++
+ #endif /* _LINUX_SUSPEND_H */
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -31,6 +31,10 @@
+ #include <linux/compiler.h>
+ #include <linux/moduleparam.h>
+ #include <linux/fs.h>
++#include <linux/rtc.h>
++#include <linux/of_irq.h>
++#include <linux/interrupt.h>
++#include <linux/pm_wakeup.h>
+ 
+ #include "power.h"
+ 
+@@ -54,6 +58,136 @@
+ 
+ unsigned int pm_suspend_global_flags;
+ EXPORT_SYMBOL_GPL(pm_suspend_global_flags);
++
++/* Uses the RTC core queue; other clients retain their own timers. */
++static const struct s2idle_maintenance_ops *maintenance_ops;
++static struct rtc_device *maintenance_rtc;
++static struct rtc_timer maintenance_timer;
++static struct pm_maintenance_wakeup maintenance_wakeup;
++static atomic_t maintenance_fired;
++static int maintenance_irq;
++
++static void maintenance_alarm(struct rtc_device *rtc)
++{
++	if (rtc == maintenance_rtc)
++		atomic_set(&maintenance_fired, 1);
++}
++
++static bool maintenance_queue_empty(void)
++{
++	bool empty;
++
++	mutex_lock(&maintenance_rtc->ops_lock);
++	empty = !timerqueue_getnext(&maintenance_rtc->timerqueue);
++	mutex_unlock(&maintenance_rtc->ops_lock);
++	return empty;
++}
++
++static void maintenance_cancel(void)
++{
++	rtc_timer_cancel(maintenance_rtc, &maintenance_timer);
++	flush_work(&maintenance_rtc->irqwork);
++}
++
++static bool maintenance_arm(void)
++{
++	struct rtc_time now;
++	int ret;
++
++	if (!maintenance_queue_empty() ||
++	    rtc_read_time(maintenance_rtc, &now) ||
++	    !pm_maintenance_checkpoint(&maintenance_wakeup,
++			maintenance_rtc->dev.parent, maintenance_irq))
++		return false;
++	atomic_set(&maintenance_fired, 0);
++	ret = rtc_timer_start(maintenance_rtc, &maintenance_timer,
++		ktime_set(rtc_tm_to_time64(&now) + maintenance_ops->period_seconds, 0), 0);
++	if (ret || pm_wakeup_pending()) {
++		maintenance_cancel();
++		return false;
++	}
++	return true;
++}
++
++static int maintenance_begin(void)
++{
++	if (maintenance_arm() && maintenance_ops->begin(maintenance_ops->data))
++		return true;
++	maintenance_cancel();
++	/* Sleep is still going ahead, but periodic service is unavailable. */
++	return maintenance_ops->end(maintenance_ops->data, false);
++}
++
++static bool maintenance_again(void)
++{
++	/* Drain the real RTC handler and its core work before inspecting counts.
++	 * No unrelated wake source or already queued RTC client is consumed.
++	 */
++	synchronize_irq(maintenance_irq);
++	flush_work(&maintenance_rtc->irqwork);
++	if (!atomic_read(&maintenance_fired) || !maintenance_queue_empty() ||
++	    !pm_maintenance_consume(&maintenance_wakeup))
++		return false;
++	if (!maintenance_ops->again(maintenance_ops->data))
++		return false;
++	return maintenance_arm();
++}
++
++static void maintenance_end(void)
++{
++	maintenance_cancel();
++	maintenance_ops->end(maintenance_ops->data, true);
++}
++
++int s2idle_register_maintenance(const struct s2idle_maintenance_ops *ops)
++{
++	struct rtc_device *rtc;
++	unsigned int flags;
++	int irq, ret = 0;
++
++	if (!ops || !ops->begin || !ops->again || !ops->end || !ops->rtc_name ||
++	    ops->period_seconds < 2 || ops->period_seconds > 30)
++		return -EINVAL;
++	flags = lock_system_sleep();
++	if (maintenance_ops) {
++		ret = -EBUSY;
++		goto out;
++	}
++	rtc = rtc_class_open(ops->rtc_name);
++	if (!rtc) {
++		ret = -ENODEV;
++		goto out;
++	}
++	irq = of_irq_get(rtc->dev.parent->of_node, 0);
++	if (irq <= 0 || !device_may_wakeup(rtc->dev.parent) ||
++	    !test_bit(RTC_FEATURE_ALARM, rtc->features)) {
++		ret = -ENODEV;
++		rtc_class_close(rtc);
++		goto out;
++	}
++	maintenance_rtc = rtc;
++	maintenance_irq = irq;
++	rtc_timer_init(&maintenance_timer, maintenance_alarm, rtc);
++	maintenance_ops = ops;
++out:
++	unlock_system_sleep(flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(s2idle_register_maintenance);
++
++void s2idle_unregister_maintenance(const struct s2idle_maintenance_ops *ops)
++{
++	unsigned int flags = lock_system_sleep();
++
++	if (maintenance_ops == ops) {
++		maintenance_cancel();
++		maintenance_ops = NULL;
++		rtc_class_close(maintenance_rtc);
++		maintenance_rtc = NULL;
++	}
++	unlock_system_sleep(flags);
++}
++EXPORT_SYMBOL_GPL(s2idle_unregister_maintenance);
+ 
+ static const struct platform_suspend_ops *suspend_ops;
+ static const struct platform_s2idle_ops *s2idle_ops;
+@@ -504,7 +638,7 @@
+ int suspend_devices_and_enter(suspend_state_t state)
+ {
+ 	int error;
+-	bool wakeup = false;
++	bool wakeup = false, maintenance = false;
+ 
+ 	if (!sleep_state_supported(state))
+ 		return -ENOSYS;
+@@ -529,11 +663,26 @@
+ 	if (suspend_test(TEST_DEVICES))
+ 		goto Recover_platform;
+ 
++	if (state == PM_SUSPEND_TO_IDLE && maintenance_ops) {
++		error = maintenance_begin();
++		if (error < 0)
++			goto Recover_platform;
++		maintenance = error > 0;
++	}
++
+ 	do {
+ 		error = suspend_enter(state, &wakeup);
+-	} while (!error && !wakeup && platform_suspend_again(state));
++		/* I2C noirq state and runtime PM are restored here. Normal resume
++		 * remains deferred, including display, networking and userspace.
++		 */
++	} while (!error && !wakeup &&
++		 (state == PM_SUSPEND_TO_IDLE ?
++		  maintenance && maintenance_again() :
++		  platform_suspend_again(state)));
+ 
+  Resume_devices:
++	if (maintenance)
++		maintenance_end();
+ 	suspend_test_start();
+ 	dpm_resume_end(PMSG_RESUME);
+ 	suspend_test_finish("resume devices");
+@@ -576,6 +725,7 @@
+ static int enter_state(suspend_state_t state)
+ {
+ 	int error;
++	bool maintenance_events = false;
+ 
+ 	trace_suspend_resume(TPS("suspend_enter"), state, true);
+ 	if (state == PM_SUSPEND_TO_IDLE) {
+@@ -591,6 +741,12 @@
+ 	if (!mutex_trylock(&system_transition_mutex))
+ 		return -EBUSY;
+ 
++	if (state == PM_SUSPEND_TO_IDLE && maintenance_ops) {
++		error = pm_maintenance_enable_events();
++		if (error < 0)
++			goto Unlock;
++		maintenance_events = error > 0;
++	}
+ 	if (state == PM_SUSPEND_TO_IDLE)
+ 		s2idle_begin();
+ 
+@@ -619,9 +775,12 @@
+ 
+  Finish:
+ 	events_check_enabled = false;
++	maintenance_events = false;
+ 	pm_pr_dbg("Finishing wakeup.\n");
+ 	suspend_finish();
+  Unlock:
++	if (maintenance_events)
++		events_check_enabled = false;
+ 	mutex_unlock(&system_transition_mutex);
+ 	return error;
+ }
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -892,6 +892,107 @@
+ }
+ EXPORT_SYMBOL_GPL(pm_wakeup_pending);
+ 
++/* Ordinary systemd sleep writes /sys/power/state without saving wakeup_count.
++ * Establish a baseline before freezing only when userspace has not provided
++ * one. Preserve an existing count, including any pending event against it.
++ */
++int pm_maintenance_enable_events(void)
++{
++	unsigned int count, inpr;
++	unsigned long flags;
++	int ret = 0;
++
++	raw_spin_lock_irqsave(&events_lock, flags);
++	if (!events_check_enabled) {
++		split_counters(&count, &inpr);
++		if (inpr) {
++			ret = -EBUSY;
++		} else {
++			saved_count = count;
++			events_check_enabled = true;
++			ret = 1;
++		}
++	}
++	raw_spin_unlock_irqrestore(&events_lock, flags);
++	return ret;
++}
++
++/* Do not rebase an existing pending wakeup. In particular, an unrelated
++ * source observed before this checkpoint belongs to the normal resume path.
++ */
++bool pm_maintenance_checkpoint(struct pm_maintenance_wakeup *token,
++			       struct device *dev, unsigned int irq)
++{
++	struct wakeup_source *ws;
++	unsigned long flags;
++	unsigned int count, inpr;
++	bool ok = false;
++
++	if (!dev || !irq)
++		return false;
++	spin_lock_irqsave(&dev->power.lock, flags);
++	ws = dev->power.wakeup;
++	if (!ws)
++		goto out;
++	spin_lock(&ws->lock);
++	raw_spin_lock(&events_lock);
++	raw_spin_lock(&wakeup_irq_lock);
++	split_counters(&count, &inpr);
++	if (events_check_enabled && count == saved_count && !inpr &&
++	    !ws->active && !wakeup_irq[0] && !wakeup_irq[1] &&
++	    !atomic_read(&pm_abort_suspend)) {
++		*token = (struct pm_maintenance_wakeup) {
++			.dev = dev, .irq = irq, .count = count, .events = ws->event_count,
++		};
++		ok = true;
++	}
++	raw_spin_unlock(&wakeup_irq_lock);
++	raw_spin_unlock(&events_lock);
++	spin_unlock(&ws->lock);
++out:
++	spin_unlock_irqrestore(&dev->power.lock, flags);
++	return ok;
++}
++EXPORT_SYMBOL_GPL(pm_maintenance_checkpoint);
++
++bool pm_maintenance_consume(struct pm_maintenance_wakeup *token)
++{
++	struct device *dev = token->dev;
++	struct wakeup_source *ws;
++	unsigned long flags;
++	unsigned int count, inpr;
++	bool ok = false;
++
++	if (!dev || !token->irq)
++		return false;
++	spin_lock_irqsave(&dev->power.lock, flags);
++	ws = dev->power.wakeup;
++	if (!ws)
++		goto out;
++	spin_lock(&ws->lock);
++	raw_spin_lock(&events_lock);
++	raw_spin_lock(&wakeup_irq_lock);
++	split_counters(&count, &inpr);
++	if (!ws->active && !inpr && ws->event_count == token->events + 1 &&
++	    count == token->count + 1 && wakeup_irq[0] == token->irq &&
++	    !wakeup_irq[1] && atomic_cmpxchg(&pm_abort_suspend, 1, 0) == 1) {
++		wakeup_irq[0] = 0;
++		/* Keep the observed count, never absorb a concurrently arriving
++		 * source. A later event is caught by the normal PM pending check.
++		 */
++		saved_count = count;
++		events_check_enabled = true;
++		ok = true;
++	}
++	raw_spin_unlock(&wakeup_irq_lock);
++	raw_spin_unlock(&events_lock);
++	spin_unlock(&ws->lock);
++out:
++	spin_unlock_irqrestore(&dev->power.lock, flags);
++	return ok;
++}
++EXPORT_SYMBOL_GPL(pm_maintenance_consume);
++
+ void pm_system_wakeup(void)
+ {
+ 	atomic_inc(&pm_abort_suspend);

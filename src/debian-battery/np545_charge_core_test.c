@@ -180,6 +180,80 @@ static void run_tests(void)
 	f.line=0;f.stuck=1;CHECK(nc_ack(&c,&detach)==-ETIMEDOUT);CHECK(f.ack==3);
 	setup(&f,&c,15000);f.line=0;f.lp=0x48;CHECK(nc_ack(&c,&detach)<0);CHECK(!f.ack);
 }
+/* Periodic maintenance must use the production policy, never stale telemetry. */
+static void sleep_tests(void)
+{
+	struct fake f;
+	struct nc_controller c;
+	int mv, i, old, selects;
+	u64 active;
+
+	for (mv = 12000; mv <= 15000; mv += 3000) {
+		setup(&f, &c, mv); CHECK(!step(&f, &c, 0));
+		CHECK(!step(&f, &c, 1000)); CHECK(!nc_sleep_prepare(&c));
+		CHECK(c.sleeping && c.target == 1024);
+		CHECK(nc_step(&c, false) == -EBUSY);
+		old = f.writes[0x14]; selects = f.selects; active = c.policy.active_ms;
+		for (i = 0; i < 20; i++) {
+			f.now += NC_SLEEP_INTERVAL_MS;
+			CHECK(!nc_sleep_service(&c, false));
+			CHECK(c.sleeping && c.target == 1024 && c.valid && c.pd.mv == mv);
+		}
+		CHECK(f.writes[0x14] == old + 20);
+		CHECK(f.selects == selects && !f.writes[0x15] && !f.writes[0x3f]);
+		CHECK(c.policy.active_ms >= active + 20 * NC_SLEEP_INTERVAL_MS);
+		CHECK(f.regs[0x12] == 0xe70e);
+		f.now += 2000; CHECK(!nc_sleep_finish(&c, false));
+		CHECK(!c.sleeping && c.target == 1024 && !c.recovering);
+		CHECK(!step(&f, &c, 1000));
+	}
+	setup(&f, &c, 15000); CHECK(!step(&f, &c, 0));
+	CHECK(!nc_sleep_prepare(&c)); f.now += NC_SLEEP_INTERVAL_MS;
+	f.sample.flags = 0x40e0; f.sample.capacity = 100;
+	CHECK(!nc_sleep_service(&c, false)); CHECK(!c.target && c.state == NC_FULL);
+	old = f.writes[0x14];
+	for (i = 0; i < 5; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); }
+	CHECK(f.writes[0x14] == old && !c.policy.active_ms);
+	f.sample.flags = 0x80; f.sample.capacity = 95; f.now += NC_SLEEP_INTERVAL_MS;
+	CHECK(!nc_sleep_service(&c, false)); CHECK(!c.target && c.state == NC_QUALIFY);
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); CHECK(c.target == 1024);
+	c.limit = 80; f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(!c.target && c.state == NC_LIMIT);
+	f.sample.capacity = 75;
+	for (i = 0; i < 2; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); }
+	CHECK(c.target == 1024);
+	f.sample.temp = 401; f.now += NC_SLEEP_INTERVAL_MS;
+	CHECK(!nc_sleep_service(&c, false)); CHECK(!c.target && c.state == NC_THERMAL);
+	f.sample.temp = 290;
+	for (i = 0; i < 2; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); }
+	CHECK(c.target == 1024);
+	CHECK(!nc_suspend(&c)); CHECK(!c.sleeping && !c.target);
+
+	/* Deadline miss, time reversal, telemetry fault, input drift, detach and budget. */
+	for (i = 0; i < 9; i++) {
+		setup(&f, &c, 15000); CHECK(!step(&f, &c, 0)); CHECK(!nc_sleep_prepare(&c));
+		old = f.writes[0x14]; f.now += NC_SLEEP_INTERVAL_MS;
+		switch (i) {
+		case 0: f.now += NC_SLEEP_MAX_GAP_MS; break;
+		case 1: f.now = c.last_tick - 1; break;
+		case 2: f.sample_error = 1; break;
+		case 3: f.regs[0x3f] = f.regs[0x22] = 0x0900; break;
+		case 4: f.pd_mv = 12000; break;
+		case 5: f.pd_mv = 0; f.sample.current_ma = -800; break;
+		case 6: c.policy.active_ms = 8ULL * 3600 * 1000 - 10000; break;
+		case 7: f.regs[0x12] = 0; break;
+		case 8: f.sample.duration_ms = 3001; break;
+		}
+		f.nowrites_nonzero = 1;
+		CHECK(nc_sleep_service(&c, i == 5) < 0);
+		CHECK(!c.sleeping && !c.target && f.regs[0x14] == 0);
+		CHECK(f.writes[0x14] == old + 1);
+	}
+	setup(&f, &c, 5000); CHECK(nc_sleep_prepare(&c) < 0); CHECK(!c.sleeping && !c.target);
+	/* Ordinary polling keeps its original short-gap recovery. */
+	setup(&f, &c, 15000); CHECK(!step(&f, &c, 0));
+	CHECK(!step(&f, &c, NC_SLEEP_INTERVAL_MS)); CHECK(!c.target && c.state == NC_RECOVERY);
+}
 /* ctypes entry point for differential testing against the existing Python policy. */
 void *policy_new(void) { return calloc(1,sizeof(struct nc_policy)); }
 void policy_free(void *p) { free(p); }
@@ -192,5 +266,5 @@ int policy_call(void *p,const long long *v,int limit,int *state)
 	*state=st;return result;
 }
 #ifndef NC_SHARED_TEST
-int main(void) { run_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
+int main(void) { run_tests(); sleep_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
 #endif

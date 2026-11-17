@@ -9,8 +9,18 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/sysfs.h>
 
+static unsigned int sleep_case;
+module_param(sleep_case, uint, 0444);
+static unsigned int sleep_suspend, sleep_early, sleep_resume, sleep_target_errors, sleep_zero_writes;
+module_param(sleep_suspend, uint, 0444);
+module_param(sleep_early, uint, 0444);
+module_param(sleep_resume, uint, 0444);
+module_param(sleep_target_errors, uint, 0444);
+module_param(sleep_zero_writes, uint, 0444);
+static bool sleep_active;
 static DEFINE_MUTEX(lock);
 static struct platform_device *pdev;
 static struct i2c_adapter pd_bus, bat_bus;
@@ -93,6 +103,8 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 		} else if (!is_pd && msgs[0].addr == 9 && msgs[0].len == 3) {
 			reg = data[0]; value = data[1] | data[2] << 8;
 			writes[reg]++;
+			if (sleep_active && reg == 0x14 && !value)
+				sleep_zero_writes++;
 			if (reg == 0x14 && value && fail_charge) ret = -EIO;
 			else {
 				regs[reg] = value;
@@ -161,15 +173,83 @@ static int add_bus(struct i2c_adapter *bus, const char *name, const char *path)
 	if (!bus->dev.of_node) return -ENODEV;
 	return i2c_add_adapter(bus);
 }
+/* Real I2C core rejects transfers during the noirq window. The production
+ * charger must wait for adapter resume and early callbacks before maintenance.
+ */
+static int sim_suspend(struct device *dev)
+{
+	if (sleep_case) { sleep_suspend++; sleep_active = true; }
+	return 0;
+}
+static int sim_suspend_noirq(struct device *dev)
+{
+	if (sleep_case) {
+		if (sleep_case != 2 && READ_ONCE(regs[0x14]) != 1024)
+			sleep_target_errors++;
+		if (sleep_case == 2 && sleep_early < 2 && READ_ONCE(regs[0x14]))
+			sleep_target_errors++;
+	}
+	i2c_mark_adapter_suspended(&pd_bus);
+	i2c_mark_adapter_suspended(&bat_bus);
+	return 0;
+}
+static int sim_resume_noirq(struct device *dev)
+{
+	i2c_mark_adapter_resumed(&pd_bus);
+	i2c_mark_adapter_resumed(&bat_bus);
+	return 0;
+}
+static int sim_resume_early(struct device *dev)
+{
+	if (!sleep_case)
+		return 0;
+	mutex_lock(&lock);
+	sleep_early++;
+	if (sleep_case == 2 && sleep_early == 1) { soc = 95; flags = 0x80; }
+	if (sleep_case == 3 && sleep_early == 1) regs[0x20] = 0x8080;
+	mutex_unlock(&lock);
+	if ((sleep_case == 1 && sleep_early == 3) ||
+	    (sleep_case == 2 && sleep_early == 4) ||
+	    (sleep_case == 4 && sleep_early == 1))
+		pm_wakeup_event(dev, 0);
+	return 0;
+}
+static int sim_resume(struct device *dev)
+{
+	if (sleep_case) { sleep_resume++; sleep_active = false; }
+	return 0;
+}
+static const struct dev_pm_ops sim_pm = {
+	.suspend = sim_suspend, .suspend_noirq = sim_suspend_noirq,
+	.resume_noirq = sim_resume_noirq, .resume_early = sim_resume_early, .resume = sim_resume,
+};
+static int sim_probe(struct platform_device *dev)
+{
+	return device_init_wakeup(&dev->dev, true);
+}
+static void sim_remove(struct platform_device *dev)
+{
+	device_init_wakeup(&dev->dev, false);
+}
+static struct platform_driver sim_driver = {
+	.probe = sim_probe, .remove = sim_remove,
+	.driver = { .name = "np545-charge-sim", .pm = &sim_pm },
+};
 static int __init sim_init(void)
 {
 	int ret;
-	if (!of_machine_is_compatible("linux,np545-charge-sim")) return -ENODEV;
+	if (!of_machine_is_compatible("linux,np545-charge-sim") || sleep_case > 4) return -ENODEV;
 	regs[0xfe] = 0x40; regs[0xff] = 0x89; regs[0x12] = 0xe70e;
 	regs[0x14] = 3776; regs[0x15] = 8760; regs[0x20] = 0x8000;
 	regs[0x3f] = regs[0x22] = 0x2e00;
+	if (sleep_case == 2) {
+		mv = 12000; soc = 100; flags = 0x40e0;
+		regs[0x3f] = regs[0x22] = 0x3c00;
+	}
+	ret = platform_driver_register(&sim_driver);
+	if (ret) return ret;
 	pdev = platform_device_register_simple("np545-charge-sim", -1, NULL, 0);
-	if (IS_ERR(pdev)) return PTR_ERR(pdev);
+	if (IS_ERR(pdev)) { ret = PTR_ERR(pdev); goto driver; }
 	ret = sysfs_create_groups(&pdev->dev.kobj, sim_groups);
 	if (ret) goto device;
 	irq = irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE);
@@ -196,6 +276,8 @@ groups:
 	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
 device:
 	platform_device_unregister(pdev);
+driver:
+	platform_driver_unregister(&sim_driver);
 	return ret;
 }
 static void __exit sim_exit(void)
@@ -205,6 +287,7 @@ static void __exit sim_exit(void)
 	gpiochip_remove(&gpio); irq_free_descs(irq, 1);
 	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
 	platform_device_unregister(pdev);
+	platform_driver_unregister(&sim_driver);
 }
 module_init(sim_init);
 module_exit(sim_exit);
