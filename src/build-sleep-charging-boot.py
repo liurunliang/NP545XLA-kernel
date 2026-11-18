@@ -16,8 +16,12 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('efi','kernel','validation','output'):p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--maintenance-modules',type=Path)
+    p.add_argument('--checkpoints',action='store_true')
     a=p.parse_args();maint=a.maintenance_modules is not None;src=Path(__file__).resolve().parent;out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     names=(['qemu-pm-m3-direct','qemu-charger-m3-direct-base']+[f'qemu-sleep-charge-m3-direct-case{i}' for i in range(1,5)]) if maint else ['qemu-rtc-m1-v3','qemu-charger-m1']
+    if a.checkpoints:
+        if not maint: p.error('--checkpoints requires --maintenance-modules')
+        names=['qa-coordinator']+['qa-'+str(i) for i in range(8)]+['qa-reset']
     tests={n:json.loads((a.validation/n/'result.json').read_text()) for n in names}
     assert all(r['passed'] for r in tests.values())
     image=digest(a.kernel/'Image');assert tests[names[0]]['image_sha256']==image
@@ -27,13 +31,20 @@ def main():
             assert tests[name]['kernel_notes_sha256']==notes
             for module in ('np545_battery.ko','np545_charger.ko'):
                 assert tests[name]['sha256'][module]==digest(a.maintenance_modules/module)
-    base_sha=digest(a.efi);assert base_sha==('f99ad33696d7a811ea0b4f4e3317ec1a75593056ccb8077a521b9078935ceb80' if maint else 'a9133f5d3b1646f5a2dba6fd5a611154f1184bc46abd0985173f3d2518d4e12c')
+    if a.checkpoints:
+        assert tests['qa-reset']['checkpoint_reset']['origin'] != tests['qa-reset']['checkpoint_reset']['recovery']
+    base_sha=digest(a.efi)
+    expected_base=('f99ad33696d7a811ea0b4f4e3317ec1a75593056ccb8077a521b9078935ceb80' if maint else 'a9133f5d3b1646f5a2dba6fd5a611154f1184bc46abd0985173f3d2518d4e12c')
+    if a.checkpoints: expected_base='f00eb0f04de48baaeed46c5f680bf4a2c2ac9f86534c38cd810a08e8f3f0b158'
+    assert base_sha==expected_base
     base=subprocess.check_output(['python3',str(src/'read-grub-menu.py'),str(a.efi)],text=True)
     entry='sleep-maintenance' if maint else 'sleep-charging-rtc'
     prefix='sleepmaint' if maint else 'sleepcharge'
+    if a.checkpoints: entry,prefix='sleep-checkpoints','sleepcheck'
     flag='np545_'+prefix+'_once'
     env_name='np545-'+prefix+'.env'
     marker='np545.sleepcharge=1' if maint else 'np545.sleepcharge_rtc=1'
+    if a.checkpoints: marker='np545.sleepcheck=1'
     assert entry not in base and flag not in base
     def extract(pattern):
         matches=re.findall(pattern+r'.*?^\}',base,re.M|re.S);assert len(matches)==1,pattern
@@ -62,6 +73,12 @@ fi
         addition=addition.replace('np545.sleepcharge_rtc=1',marker).replace('sleepcharge_boot',prefix+'_boot').replace('sleepcharge_prepare',prefix+'_prepare').replace('sleep-charging-rtc',entry).replace('RTC validation','kernel maintenance')
         assert addition.count(' '+marker+' ')==1 and 'np545.sleepmaint_rtc=' not in addition
         once=once.replace('sleepcharge',prefix).replace('sleep-charging-rtc',entry)
+    if a.checkpoints:
+        args=tests['qa-reset']['command'][-1].split()
+        reserve_args=[x for x in args if x.startswith(('reserve_mem=', 'ramoops.', 'pstore.'))]
+        assert 'reserve_mem=1M:32M:np545pm' in reserve_args and 'pstore.backend=ramoops' in reserve_args
+        addition=addition.replace('kernel maintenance','RTC checkpoints').replace('loglevel=6 '+marker,
+                    'loglevel=7 '+marker+' '+' '.join(reserve_args))
     trial=base+'\n'+addition+'\n'+once
     (out/'base-menu').write_text(base);(out/'trial-menu').write_text(trial)
     shutil.copy2(a.efi,out/'original.EFI')
@@ -82,6 +99,9 @@ fi
               rtc_module=digest(out/'rtc-pm8xxx.ko'),default_preserved=True,automatic_rtc_load=maint,automatic_suspend=False,
               entry=entry,prefix=prefix,env_name=env_name,env_key=flag,marker=marker)
     if maint:
+        dropin='96-sleep-checkpoints.conf' if a.checkpoints else '95-sleep-maintenance.conf'
+        if a.checkpoints:
+            meta['before_kernel_notes_sha256']='1fa8a1b29976929937c8ca4d299faae7cd46d8668f1d0cddbda138d9dc7e863f'
         runtime=out/'runtime';runtime.mkdir()
         modules=[]
         for filename,name,source in [('np545_battery.ko','np545_battery',a.maintenance_modules/'np545_battery.ko'),('rtc-pm8xxx.ko','rtc_pm8xxx',a.kernel/'rtc-pm8xxx.ko'),('np545_charger.ko','np545_charger',a.maintenance_modules/'np545_charger.ko')]:
@@ -91,11 +111,13 @@ fi
                 subprocess.run(['objcopy','--dump-section','.note.gnu.build-id='+str(note),str(source),str(Path(tmp)/'module.ko')],check=True)
                 modules.append(dict(file=filename,name=name,sha256=digest(source),note_sha256=digest(note)))
         shutil.copy2(src/'debian-battery/sleep_maintenance_load.py',runtime/'load.py')
-        (runtime/'runtime.json').write_text(json.dumps(dict(kernel_notes_sha256=notes,modules=modules),indent=2)+'\n')
+        if a.checkpoints:
+            shutil.copy2(src/'probe-sleep-charge-cycle.py',runtime/'probe.py')
+        (runtime/'runtime.json').write_text(json.dumps(dict(marker=marker,kernel_notes_sha256=notes,modules=modules),indent=2)+'\n')
         destination='/usr/lib/np545xla-sleep-maintenance/'+image
-        (out/'95-sleep-maintenance.conf').write_text('[Service]\nExecStartPre=/usr/bin/python3 '+destination+'/load.py\n')
+        (out/dropin).write_text('[Service]\nExecStartPre=/usr/bin/python3 '+destination+'/load.py\n')
         meta['runtime_files']={str(f.relative_to(out)):destination+'/'+f.name for f in sorted(runtime.iterdir())}
-        meta['runtime_files']['95-sleep-maintenance.conf']='/etc/systemd/system/np545-kernel-charge.service.d/95-sleep-maintenance.conf'
+        meta['runtime_files'][dropin]='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
     (out/'metadata.json').write_text(json.dumps(meta,indent=2)+'\n')
     (out/'OFFLINE.json').write_text(json.dumps(tests,indent=2)+'\n')
     (out/'SHA256SUMS').write_text(''.join(digest(f)+'  '+str(f.relative_to(out))+'\n' for f in sorted(out.rglob('*')) if f.is_file()))

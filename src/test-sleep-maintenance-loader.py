@@ -56,6 +56,19 @@ class LoaderTests(unittest.TestCase):
         self.put('/proc/cmdline', b'np545.sleepcharge_rtc=1')
         loader.main(); self.assertFalse(self.calls)
 
+    def test_two_installed_loaders_select_their_own_entry(self):
+        self.put('/proc/cmdline', b'np545.sleepcheck=1')
+        loader.main()
+        self.assertFalse(self.calls)
+        self.meta['marker'] = 'np545.sleepcheck=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        self.put('/proc/cmdline', b'np545.sleepcharge=1')
+        loader.main()
+        self.assertFalse(self.calls)
+        self.put('/proc/cmdline', b'np545.sleepcheck=1')
+        loader.main()
+        self.assertEqual(len(self.calls), 3)
+
     def test_load_order_limit_and_idempotence(self):
         loader.main(); self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.calls[-1][-1], 'charge_limit=80')

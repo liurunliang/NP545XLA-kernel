@@ -24,6 +24,26 @@ static unsigned int charge_limit = 100;
 module_param(charge_limit, uint, 0444);
 MODULE_PARM_DESC(charge_limit, "Initial charge limit (80 or 100 percent); runtime changes use power_supply");
 
+/* Diagnostic mode: finish the suspend after the first serviced RTC alarm.
+ * Set only for a bounded hardware test; normal operation keeps servicing.
+ */
+static bool single_cycle_test;
+module_param(single_cycle_test, bool, 0600);
+MODULE_PARM_DESC(single_cycle_test, "Return from s2idle after one charging maintenance cycle");
+
+/* The original one-cycle switch takes precedence while it is set. */
+static unsigned int test_cycle_limit;
+static int set_cycle_limit(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, 2);
+}
+static const struct kernel_param_ops cycle_limit_ops = {
+	.set = set_cycle_limit,
+	.get = param_get_uint,
+};
+module_param_cb(test_cycle_limit, &cycle_limit_ops, &test_cycle_limit, 0600);
+MODULE_PARM_DESC(test_cycle_limit, "RTC maintenance cycles before full resume (0=normal, 1 or 2=test)");
+
 struct np545_charger {
 	struct device *dev;
 	struct mutex lock;
@@ -34,6 +54,7 @@ struct np545_charger {
 	struct power_supply *battery, *supply;
 	struct nc_controller core;
 	bool suspended, removing, maintenance_registered, maintenance_resumed;
+	unsigned int test_cycles;
 	struct s2idle_maintenance_ops maintenance_ops;
 	unsigned int maintenance_cycles;
 	int irq;
@@ -312,17 +333,23 @@ static bool maintenance_begin(void *data)
 
 	mutex_lock(&c->lock);
 	c->maintenance_cycles = 0;
+	if (c->test_cycles == 1)
+		dev_info(c->dev, "single-cycle test: RTC armed, preparing charger\n");
 	ret = c->suspended && !c->removing ? nc_sleep_prepare(&c->core) : -EBUSY;
+	if (c->test_cycles == 1)
+		dev_info(c->dev, "single-cycle test: prepare returned %d\n", ret);
 	mutex_unlock(&c->lock);
 	return !ret;
 }
 static bool maintenance_again(void *data)
 {
 	struct np545_charger *c = data;
-	bool detached = false;
+	bool detached = false, repeat;
 	int ret;
 
 	mutex_lock(&c->lock);
+	if (c->test_cycles == 1)
+		dev_info(c->dev, "single-cycle test: RTC wake accepted, sampling charger\n");
 	ret = nc_ack(&c->core, &detached);
 	if (!ret)
 		ret = nc_sleep_service(&c->core, detached);
@@ -337,8 +364,9 @@ static bool maintenance_again(void *data)
 		 c->maintenance_cycles, nc_state_name(c->core.state), c->core.pd.mv,
 		 c->core.target, c->core.sample.current_ma, c->core.sample.temp,
 		 ret, c->core.stop_error);
+	repeat = !ret && (!c->test_cycles || c->maintenance_cycles < c->test_cycles);
 	mutex_unlock(&c->lock);
-	return !ret;
+	return repeat;
 }
 static int maintenance_end(void *data, bool resuming)
 {
@@ -368,6 +396,12 @@ static int maintenance_end(void *data, bool resuming)
 	}
 	if (ret)
 		dev_warn(c->dev, "sleep maintenance ended: error=%d stop=%d\n", ret, c->core.stop_error);
+	/* A test with no owned alarm must not fall back to indefinite sleep. */
+	if (!resuming && c->test_cycles && !ret)
+		ret = -EBUSY;
+	if (c->test_cycles)
+		dev_info(c->dev, "%s-cycle test: end resuming=%d cycles=%u ret=%d\n",
+			 c->test_cycles == 1 ? "single" : "two", resuming, c->maintenance_cycles, ret);
 	mutex_unlock(&c->lock);
 	return ret;
 }
@@ -466,11 +500,17 @@ static int suspend_driver(struct device *dev)
 	cancel_delayed_work_sync(&c->work);
 	mutex_lock(&c->lock);
 	c->maintenance_resumed = false;
+	c->test_cycles = READ_ONCE(single_cycle_test) ? 1 : READ_ONCE(test_cycle_limit);
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		c->test_cycles = 0;
+	c->maintenance_cycles = 0;
 	/* The coordinator either arms RTC and enters maintenance, or calls
 	 * end(false) to stop before entering ordinary s2idle.
 	 */
 	ret = c->maintenance_registered && pm_suspend_target_state == PM_SUSPEND_TO_IDLE ?
 		0 : nc_suspend(&c->core);
+	if (c->test_cycles && !c->maintenance_registered && !ret)
+		ret = -ENODEV;
 	mutex_unlock(&c->lock);
 	if (ret) {
 		mutex_lock(&c->lock); c->suspended = false; mutex_unlock(&c->lock);

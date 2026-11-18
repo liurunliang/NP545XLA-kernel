@@ -11,10 +11,13 @@ def digest(path):
 
 
 def main():
-    if 'np545.sleepcharge=1' not in Path('/proc/cmdline').read_text().split():
+    flags = Path('/proc/cmdline').read_text().split()
+    if not {'np545.sleepcharge=1', 'np545.sleepcheck=1'}.intersection(flags):
         return
     bundle = Path(__file__).resolve().parent
     meta = json.loads((bundle/'runtime.json').read_text())
+    if meta.get('marker', 'np545.sleepcharge=1') not in flags:
+        return
     if digest(Path('/sys/kernel/notes')) != meta['kernel_notes_sha256']:
         raise RuntimeError('sleep-maintenance kernel does not match this module set')
     limit_file = Path('/etc/np545-daily-power/charge-limit')

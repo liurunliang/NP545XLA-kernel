@@ -35,8 +35,10 @@ def main():
     assert re.fullmatch(r'np545-[a-z]+\.env',env_name)
     assert re.fullmatch(r'np545_[a-z]+_once',env_key)
     runtime=meta.get('runtime_files',{})
+    checkpoint=meta.get('marker')=='np545.sleepcheck=1'
+    dropin='96-sleep-checkpoints.conf' if checkpoint else '95-sleep-maintenance.conf'
     for source,target in runtime.items():
-        assert target.startswith('/usr/lib/np545xla-sleep-maintenance/'+meta['image']+'/') or target=='/etc/systemd/system/np545-kernel-charge.service.d/95-sleep-maintenance.conf'
+        assert target.startswith('/usr/lib/np545xla-sleep-maintenance/'+meta['image']+'/') or target=='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
         assert '..' not in Path(target).parts and '..' not in Path(source).parts
         assert not Path(source).is_absolute()
         assert not Path(target).exists() or digest(Path(target))==digest(b/source)
@@ -46,7 +48,10 @@ def main():
         assert digest(b/path)==sha,name
     assert command('uname','-r')=='7.0.0'
     assert Path('/sys/class/dmi/id/product_name').read_text().strip()=='Galaxy Book Go 5G'
-    assert digest(Path('/sys/kernel/notes'))==meta['before_kernel_notes_sha256']
+    allowed_notes={meta['before_kernel_notes_sha256']}
+    if checkpoint and a.action=='arm':
+        allowed_notes.add(meta['kernel_notes_sha256'])
+    assert digest(Path('/sys/kernel/notes')) in allowed_notes
     assert command('findmnt','-no','UUID','/')=='aeb13805-ba45-4385-8a98-067b839ca579'
     root=command('findmnt','-no','SOURCE','/');disk=command('lsblk','-ndo','PKNAME',root)
     assert command('lsblk','-ndo','TRAN','/dev/'+disk)=='usb'

@@ -2,7 +2,7 @@
 # Isolated M1 kernel: accepted board fixes + RTC alarm support, no wall-clock writes.
 set -euo pipefail
 export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
-[[ ( $# == 3 || ( $# == 4 && $4 == --maintenance ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance]" >&2; exit 2; }
+[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints]" >&2; exit 2; }
 maintenance=${4:-}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath "$1")
@@ -18,7 +18,7 @@ sha256sum "$src/$unit" "$base"/{arch/arm64/boot/Image,.config,Module.symvers,vml
 cp "$src/$unit" "$out/overlay/$unit"
 patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-np545xla-lid-edge.patch"
 patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-np545xla-bt-enable.patch"
-if [[ $maintenance == --maintenance ]]; then
+if [[ -n $maintenance ]]; then
     for extra in include/linux/suspend.h kernel/power/suspend.c drivers/base/power/wakeup.c; do
         mkdir -p "$out/overlay/$(dirname "$extra")"
         cp "$src/$extra" "$out/overlay/$extra"
@@ -26,9 +26,19 @@ if [[ $maintenance == --maintenance ]]; then
     done
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-maintenance.patch"
 fi
+if [[ $maintenance == --checkpoints ]]; then
+    extra=kernel/printk/printk.c
+    mkdir -p "$out/overlay/$(dirname "$extra")"
+    cp "$src/$extra" "$out/overlay/$extra"
+    sha256sum "$src/$extra" >> "$out/baseline.sha256"
+    patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-np545-sleep-checkpoints.patch"
+fi
 cp -a --reflink=auto "$base/." "$out/obj/"
 "$src/scripts/config" --file "$out/obj/.config" --enable PM_DEBUG --disable PM_ADVANCED_DEBUG \
     --disable PM_TEST_SUSPEND --disable DPM_WATCHDOG --disable RTC_HCTOSYS --disable RTC_SYSTOHC
+if [[ $maintenance == --checkpoints ]]; then
+    "$src/scripts/config" --file "$out/obj/.config" -e PSTORE_CONSOLE -e PSTORE_RAM
+fi
 header="$base/include/generated"
 export KBUILD_BUILD_USER=$(sed -n 's/^#define LINUX_COMPILE_BY[[:space:]]*"\(.*\)"/\1/p' "$header/compile.h")
 export KBUILD_BUILD_HOST=$(sed -n 's/^#define LINUX_COMPILE_HOST[[:space:]]*"\(.*\)"/\1/p' "$header/compile.h")
@@ -49,10 +59,10 @@ unshare --user --map-root-user --mount --propagation private bash -euc '
     make -C "$src" O="$base" ARCH=arm64 -j"$jobs" Image
     make -C "$src" O="$base" ARCH=arm64 W=1 KCFLAGS=-Werror drivers/rtc/rtc-pm8xxx.ko
 ' bash "$src" "$base" "$out" "$unit" "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" > "$out/build.log" 2>&1
-python3 - "$base" "$out" <<'PY'
+python3 - "$base" "$out" "$maintenance" <<'PY'
 from pathlib import Path
 import json,re,sys
-base,out=map(Path,sys.argv[1:]);trial=out/'obj'
+base,out=map(Path,sys.argv[1:3]);trial=out/'obj'
 def config(p):
     d={}
     for line in p.read_text().splitlines():
@@ -63,6 +73,8 @@ def config(p):
 a,b=config(base/'.config'),config(trial/'.config')
 delta={k:[a.get(k,'n'),b.get(k,'n')] for k in sorted(a.keys()|b.keys()) if a.get(k,'n')!=b.get(k,'n')}
 expected={'CONFIG_PM_DEBUG':['n','y'],'CONFIG_PM_SLEEP_DEBUG':['n','y'],'CONFIG_RTC_HCTOSYS':['y','n'],'CONFIG_RTC_HCTOSYS_DEVICE':['"rtc0"','n'],'CONFIG_RTC_SYSTOHC':['y','n'],'CONFIG_RTC_SYSTOHC_DEVICE':['"rtc0"','n']}
+if sys.argv[3]=='--checkpoints':
+    expected.update(CONFIG_PSTORE_CONSOLE=['n','y'], CONFIG_PSTORE_RAM=['m','y'], CONFIG_REED_SOLOMON=['m','y'])
 assert delta==expected,delta
 (out/'config-delta.json').write_text(json.dumps(delta,indent=2)+'\n')
 for name in ('utsrelease.h','utsversion.h'):

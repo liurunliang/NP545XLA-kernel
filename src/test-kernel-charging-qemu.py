@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -121,8 +122,10 @@ fail() { echo "NC_QEMU_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
 trap 'fail unexpected_exit' EXIT
 set -e
 case_id=@CASE@
+sim_case=$case_id
+case "$case_id" in 5|6|7) sim_case=1;; esac
 insmod /np545_battery.ko
-insmod /np545_charge_sim.ko sleep_case=$case_id
+insmod /np545_charge_sim.ko sleep_case=$sim_case
 insmod /np545_charger.ko
 p=/sys/class/power_supply/np545-usb-c
 s=/sys/devices/platform/np545-charge-sim
@@ -140,13 +143,26 @@ r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
 echo s2idle > /sys/power/mem_sleep
 # Direct write mirrors the ordinary desktop/systemd sleep entry.
+if [ "$case_id" = 7 ]; then
+    knob=/sys/module/np545_charger/parameters/test_cycle_limit
+    [ "$(cat "$knob")" = 0 ] || fail limit_default
+    if echo 3 > "$knob"; then fail unbounded_limit; fi
+    echo 2 > "$knob"
+elif [ "$case_id" -ge 5 ]; then
+    knob=/sys/module/np545_charger/parameters/single_cycle_test
+    [ "$(cat "$knob")" = N ] || fail test_default
+    echo Y > "$knob"
+fi
+if [ "$case_id" = 6 ]; then echo platform > /sys/power/pm_test; fi
 echo mem > /sys/power/state
+if [ "$case_id" = 6 ]; then echo none > /sys/power/pm_test; fi
 [ "$(cat "$m/sleep_suspend")" = 1 ] || fail repeated_normal_suspend
 [ "$(cat "$m/sleep_resume")" = 1 ] || fail repeated_normal_resume
 [ "$(cat "$m/sleep_target_errors")" = 0 ] || fail charge_stopped_in_sleep
 case "$case_id" in
     1) rounds=3;;
     2) rounds=4;;
+    7) rounds=2;;
     *) rounds=1;;
 esac
 [ "$(cat "$m/sleep_early")" = "$rounds" ] || fail wrong_round_count
@@ -160,6 +176,19 @@ else
 fi
 grep -q 'option_writes=0 selections=0' "$s/registers" || fail firmware_parameters_rewritten
 [ -z "$(cat "$r/wakealarm")" ] || fail leftover_alarm
+if [ "$case_id" = 5 ]; then
+    # Let the preceding wake finish before testing the independent alarm refusal.
+    count=$(cat /sys/power/wakeup_count)
+    sleep 1
+    [ "$(cat /sys/power/wakeup_count)" = "$count" ] || fail unsettled_wake
+    # An existing alarm belongs to another client. Refuse the test and keep it.
+    echo +90 > "$r/wakealarm"
+    owned_by_other=$(cat "$r/wakealarm")
+    if echo mem > /sys/power/state; then fail indefinite_fallback; fi
+    [ "$(cat "$r/wakealarm")" = "$owned_by_other" ] || fail stolen_alarm
+    echo 0 > "$r/wakealarm"
+    echo N > "$knob"
+fi
 cat "$s/registers"
 echo "NC_SLEEP_CASE_PASS case=$case_id rounds=$rounds"
 rmmod np545_charger
@@ -171,16 +200,91 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
+# Reset the guest from outside its suspended devices. The next boot must
+# recover the first cycle and second entry from the old RAM console.
+CHECKPOINT_ARGS = ('reserve_mem=1M:32M:np545pm ramoops.mem_name=np545pm '
+                   'ramoops.console_size=0x80000 ramoops.record_size=0x20000 '
+                   'ramoops.pmsg_size=0 ramoops.ftrace_size=0 pstore.backend=ramoops')
+
+CHECKPOINT_INIT = r'''mkdir -p /sys/fs/pstore
+mount -t pstore pstore /sys/fs/pstore
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+if [ -r /sys/fs/pstore/console-ramoops-0 ]; then
+    echo "NC_RECOVERY_BOOT=$boot_id"
+    echo NC_OLD_CONSOLE_BEGIN
+    cat /sys/fs/pstore/console-ramoops-0
+    echo NC_OLD_CONSOLE_END
+    echo NC_QEMU_PASS
+    trap - EXIT
+    poweroff -f
+    while :; do sleep 1; done
+fi
+grep -q ramoops /proc/consoles || fail missing_ram_console
+echo "<5>np545-pm-test origin=$boot_id" > /dev/kmsg
+echo "NC_ORIGINAL_BOOT=$boot_id"
+'''
+
+
+def reset_guest(command, serial, log):
+    command.remove('-no-reboot')
+    command[command.index('-monitor') + 1] = 'stdio'
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT) as guest:
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if serial.exists() and 'NC_RESET_WINDOW' in serial.read_text(errors='replace'):
+                    break
+                if guest.poll() is not None:
+                    raise RuntimeError('guest exited before suspend')
+                time.sleep(0.1)
+            else:
+                raise TimeoutError('guest did not enter the reset test')
+            time.sleep(40)
+            guest.stdin.write(b'system_reset\n')
+            guest.stdin.flush()
+            return guest.wait(timeout=75)
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+
+
+def check_old_console(trace):
+    first = re.search(r'NC_ORIGINAL_BOOT=([0-9a-f-]{36})', trace)
+    second = re.search(r'NC_RECOVERY_BOOT=([0-9a-f-]{36})', trace)
+    assert first and second and first[1] != second[1], 'missing distinct boot IDs'
+    old = trace.split('NC_OLD_CONSOLE_BEGIN', 1)[1].split('NC_OLD_CONSOLE_END', 1)[0]
+    stages = ['np545-pm-test origin='+first[1], 'np545-pm prepare',
+              'np545-pm armed round=1', 'np545-pm enter round=1',
+              'np545-pm return round=1', 'np545-pm sample round=1',
+              'sleep maintenance 1: charging-normal', 'np545-pm rearm round=2',
+              'np545-pm armed round=2', 'np545-pm enter round=2']
+    tail = old
+    for stage in stages:
+        assert stage in tail, 'missing or out-of-order old RAM checkpoint: '+stage
+        tail = tail.split(stage, 1)[1]
+    assert 'np545-pm return round=2' not in old, 'reset missed the second sleep'
+    return dict(origin=first[1], recovery=second[1], recovered=stages)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--qemu',default='qemu-system-aarch64')
-    p.add_argument('--sleep-case',type=int,choices=(1,2,3,4))
+    p.add_argument('--sleep-case',type=int,choices=(1,2,3,4,5,6,7))
     p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
-    a=p.parse_args(); a.output.mkdir(parents=True,exist_ok=False)
+    p.add_argument('--reset-at-second-entry', action='store_true')
+    a=p.parse_args()
+    if a.reset_at_second_entry and (a.sleep_case != 7 or a.no_pm):
+        p.error('reset test requires --sleep-case 7 with PM enabled')
+    a.output.mkdir(parents=True,exist_ok=False)
     files={'bin/busybox':a.busybox}
     for name in ('np545_battery','np545_charge_sim','np545_charger'):files[name+'.ko']=a.modules/(name+'.ko')
     cpio.INIT=SLEEP_INIT.replace('@CASE@',str(a.sleep_case)) if a.sleep_case else INIT
+    if a.reset_at_second_entry:
+        cpio.INIT = cpio.INIT.replace('case_id=7',
+                                      CHECKPOINT_INIT+'case_id=7',1)
+        cpio.INIT = cpio.INIT.replace('echo mem > /sys/power/state',
+                                      'echo NC_RESET_WINDOW\necho mem > /sys/power/state',1)
     if a.no_pm:
         cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
     ramdisk=a.output.resolve()/'test.cpio';ramdisk.write_bytes(cpio.archive(files))
@@ -200,23 +304,42 @@ def main():
     put(bus+'/battery@b','compatible','samsung,np545xla-battery-ro')
     put(bus+'/battery@b','reg',11,kind='u')
     serial=a.output.resolve()/'serial.log'
+    loglevel = 7 if a.sleep_case in (5, 6, 7) else 6
     command=[*base,'-machine','virt,acpi=off,gic-version=3','-dtb',str(dtb),
              '-serial','file:'+str(serial),'-kernel',str(a.image.resolve()),'-initrd',str(ramdisk),
-             '-append','console=ttyAMA0,115200 rdinit=/init loglevel=6 panic=1']
+             '-append',f'console=ttyAMA0,115200 rdinit=/init loglevel={loglevel} panic=1']
+    if a.reset_at_second_entry:
+        command[-1] += ' '+CHECKPOINT_ARGS
     result=dict(passed=False,physical_hardware=False,command=command,
                 sha256={n:hashlib.sha256(f.read_bytes()).hexdigest() for n,f in files.items()})
     try:
         with (a.output/'qemu.log').open('w') as log:
-            run=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220)
-        result['exit']=run.returncode
+            if a.reset_at_second_entry:
+                code = reset_guest(command, serial, log)
+            else:
+                code = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220).returncode
+        result['exit']=code
         trace=serial.read_text(errors='replace')
-        assert run.returncode==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]
+        assert code==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]
         assert not any(s in trace for s in ('NC_QEMU_FAIL','BUG:','WARNING:','Oops:')),trace[-6000:]
         result['kernel_notes_sha256']=re.search(r'NC_KERNEL_NOTES_SHA256=([a-f0-9]{64})', trace).group(1)
         result['pm_tested']=not a.no_pm
         result['sleep_case']=a.sleep_case
-        if a.sleep_case:
+        if a.reset_at_second_entry:
+            result['checkpoint_reset'] = check_old_console(trace)
+        elif a.sleep_case:
             assert f'NC_SLEEP_CASE_PASS case={a.sleep_case}' in trace,trace[-6000:]
+        if a.sleep_case == 5:
+            assert 'single-cycle test: end resuming=1 cycles=1 ret=0' in trace
+            assert trace.count('sleep maintenance 1: charging-normal') == 1
+            assert 'single-cycle test: end resuming=0 cycles=0 ret=-16' in trace
+        if a.sleep_case == 6:
+            assert 'single-cycle test: prepare returned 0' in trace
+            assert 'single-cycle test: end resuming=1 cycles=0 ret=0' in trace
+            assert 'sleep maintenance 1:' not in trace
+        if a.sleep_case == 7 and not a.reset_at_second_entry:
+            assert 'two-cycle test: end resuming=1 cycles=2 ret=0' in trace
+            assert re.findall(r'sleep maintenance (\d+): charging-normal', trace) == ['1', '2']
         result['passed']=True
     finally:
         (a.output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
