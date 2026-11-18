@@ -91,6 +91,11 @@ for module in phy_qcom_edp panel_edp msm; do
 done
 echo "925755a9b0891c7dc39bbb73d28ab8f7193d37303b5022e8bc9d458b9b4aaa4e  $firmware" | sha256sum --check --status
 cp "$firmware" "$root/tmp/np545xla-firmware.deb"
+# The display archive omits the PMIC parent needed for power-key wake on USB.
+"$repo/src/build-debian-power-key.sh" "$kernel_build" "$stage/power-key"
+install -m 644 "$stage/power-key/np545xla-power-key_7.0.0-1_arm64.deb" "$root/tmp/power-key.deb"
+chroot "$root" dpkg --install /tmp/power-key.deb
+rm -f "$root/tmp/power-key.deb"
 chroot "$root" dpkg --install /tmp/np545xla-firmware.deb
 rm -f "$root/tmp/np545xla-firmware.deb"
 install -d "$root/usr/share/doc/np545xla-debian"
