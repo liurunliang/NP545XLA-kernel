@@ -69,6 +69,25 @@ class LoaderTests(unittest.TestCase):
         loader.main()
         self.assertEqual(len(self.calls), 3)
 
+    def test_usb_candidate_only_loads_with_its_marker(self):
+        self.meta['marker'] = 'np545.sleepusb=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertFalse(self.calls)
+        self.put('/proc/cmdline', b'np545.sleepusb=1')
+        loader.main()
+        self.assertEqual(len(self.calls), 3)
+
+    def test_pcie_candidate_isolated_from_usb_candidate(self):
+        self.meta['marker'] = 'np545.sleeppcie=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        self.put('/proc/cmdline', b'np545.sleepusb=1')
+        loader.main()
+        self.assertFalse(self.calls)
+        self.put('/proc/cmdline', b'np545.sleeppcie=1')
+        loader.main()
+        self.assertEqual(len(self.calls), 3)
+
     def test_load_order_limit_and_idempotence(self):
         loader.main(); self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.calls[-1][-1], 'charge_limit=80')

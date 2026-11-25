@@ -16,12 +16,19 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('efi','kernel','validation','output'):p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--maintenance-modules',type=Path)
-    p.add_argument('--checkpoints',action='store_true')
+    group=p.add_mutually_exclusive_group()
+    group.add_argument('--checkpoints',action='store_true')
+    group.add_argument('--usb-retention',action='store_true')
+    group.add_argument('--pcie-retention',action='store_true',help='USB baseline plus PCIe power-domain retention')
     a=p.parse_args();maint=a.maintenance_modules is not None;src=Path(__file__).resolve().parent;out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     names=(['qemu-pm-m3-direct','qemu-charger-m3-direct-base']+[f'qemu-sleep-charge-m3-direct-case{i}' for i in range(1,5)]) if maint else ['qemu-rtc-m1-v3','qemu-charger-m1']
     if a.checkpoints:
         if not maint: p.error('--checkpoints requires --maintenance-modules')
         names=['qa-coordinator']+['qa-'+str(i) for i in range(8)]+['qa-reset']
+    retention=a.usb_retention or a.pcie_retention
+    if retention:
+        if not maint: p.error('retention entries require --maintenance-modules')
+        names=['qa-coordinator','qa-base']+[f'qa-{i}' for i in range(1,7)]
     tests={n:json.loads((a.validation/n/'result.json').read_text()) for n in names}
     assert all(r['passed'] for r in tests.values())
     image=digest(a.kernel/'Image');assert tests[names[0]]['image_sha256']==image
@@ -36,15 +43,21 @@ def main():
     base_sha=digest(a.efi)
     expected_base=('f99ad33696d7a811ea0b4f4e3317ec1a75593056ccb8077a521b9078935ceb80' if maint else 'a9133f5d3b1646f5a2dba6fd5a611154f1184bc46abd0985173f3d2518d4e12c')
     if a.checkpoints: expected_base='f00eb0f04de48baaeed46c5f680bf4a2c2ac9f86534c38cd810a08e8f3f0b158'
+    if a.usb_retention: expected_base='c61a605125886e5f7f77e2a0e6c43d32b072863704c4d2ae43f536bb39643ce1'
+    if a.pcie_retention: expected_base='f4873dfff6104fcfe4737edf6f12cdb07ac10f01a813acada41705dc743d668a'
     assert base_sha==expected_base
     base=subprocess.check_output(['python3',str(src/'read-grub-menu.py'),str(a.efi)],text=True)
     entry='sleep-maintenance' if maint else 'sleep-charging-rtc'
     prefix='sleepmaint' if maint else 'sleepcharge'
     if a.checkpoints: entry,prefix='sleep-checkpoints','sleepcheck'
+    if a.usb_retention: entry,prefix='sleep-usb-retention','sleepusb'
+    if a.pcie_retention: entry,prefix='sleep-pcie-retention','sleeppcie'
     flag='np545_'+prefix+'_once'
     env_name='np545-'+prefix+'.env'
     marker='np545.sleepcharge=1' if maint else 'np545.sleepcharge_rtc=1'
     if a.checkpoints: marker='np545.sleepcheck=1'
+    if a.usb_retention: marker='np545.sleepusb=1'
+    if a.pcie_retention: marker='np545.sleeppcie=1'
     assert entry not in base and flag not in base
     def extract(pattern):
         matches=re.findall(pattern+r'.*?^\}',base,re.M|re.S);assert len(matches)==1,pattern
@@ -79,6 +92,9 @@ fi
         assert 'reserve_mem=1M:32M:np545pm' in reserve_args and 'pstore.backend=ramoops' in reserve_args
         addition=addition.replace('kernel maintenance','RTC checkpoints').replace('loglevel=6 '+marker,
                     'loglevel=7 '+marker+' '+' '.join(reserve_args))
+    if retention:
+        title='USB + PCIe retention' if a.pcie_retention else 'USB retention'
+        addition=addition.replace('kernel maintenance',title)
     trial=base+'\n'+addition+'\n'+once
     (out/'base-menu').write_text(base);(out/'trial-menu').write_text(trial)
     shutil.copy2(a.efi,out/'original.EFI')
@@ -102,6 +118,12 @@ fi
         dropin='96-sleep-checkpoints.conf' if a.checkpoints else '95-sleep-maintenance.conf'
         if a.checkpoints:
             meta['before_kernel_notes_sha256']='1fa8a1b29976929937c8ca4d299faae7cd46d8668f1d0cddbda138d9dc7e863f'
+        if a.usb_retention:
+            dropin='97-sleep-usb-retention.conf'
+            meta['before_kernel_notes_sha256']='a53b93d89a60d9208f74052ba8a40eda07f209f52a93d5f3ba53b8996463eb4a'
+        if a.pcie_retention:
+            dropin='98-sleep-pcie-retention.conf'
+            meta['before_kernel_notes_sha256']='bb30a877a0d3df3d29d80fa5575e278cd277da87a54cd90ddd3774250304b77d'
         runtime=out/'runtime';runtime.mkdir()
         modules=[]
         for filename,name,source in [('np545_battery.ko','np545_battery',a.maintenance_modules/'np545_battery.ko'),('rtc-pm8xxx.ko','rtc_pm8xxx',a.kernel/'rtc-pm8xxx.ko'),('np545_charger.ko','np545_charger',a.maintenance_modules/'np545_charger.ko')]:
@@ -111,13 +133,16 @@ fi
                 subprocess.run(['objcopy','--dump-section','.note.gnu.build-id='+str(note),str(source),str(Path(tmp)/'module.ko')],check=True)
                 modules.append(dict(file=filename,name=name,sha256=digest(source),note_sha256=digest(note)))
         shutil.copy2(src/'debian-battery/sleep_maintenance_load.py',runtime/'load.py')
-        if a.checkpoints:
+        if a.checkpoints or retention:
             shutil.copy2(src/'probe-sleep-charge-cycle.py',runtime/'probe.py')
         (runtime/'runtime.json').write_text(json.dumps(dict(marker=marker,kernel_notes_sha256=notes,modules=modules),indent=2)+'\n')
         destination='/usr/lib/np545xla-sleep-maintenance/'+image
         (out/dropin).write_text('[Service]\nExecStartPre=/usr/bin/python3 '+destination+'/load.py\n')
         meta['runtime_files']={str(f.relative_to(out)):destination+'/'+f.name for f in sorted(runtime.iterdir())}
         meta['runtime_files'][dropin]='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
+    if a.usb_retention:
+        subprocess.run(['bash', str(src/'build-debian-wifi-sleep.sh'), str(out)], check=True)
+        meta['wifi_sleep_package'] = 'np545xla-usb-retention-wifi-sleep_1.0-1_all.deb'
     (out/'metadata.json').write_text(json.dumps(meta,indent=2)+'\n')
     (out/'OFFLINE.json').write_text(json.dumps(tests,indent=2)+'\n')
     (out/'SHA256SUMS').write_text(''.join(digest(f)+'  '+str(f.relative_to(out))+'\n' for f in sorted(out.rglob('*')) if f.is_file()))

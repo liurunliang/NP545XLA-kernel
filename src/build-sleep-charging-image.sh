@@ -2,7 +2,7 @@
 # Isolated M1 kernel: accepted board fixes + RTC alarm support, no wall-clock writes.
 set -euo pipefail
 export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
-[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints]" >&2; exit 2; }
+[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints || $4 == --usb-retention || $4 == --pcie-retention ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints|--usb-retention|--pcie-retention]" >&2; exit 2; }
 maintenance=${4:-}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath "$1")
@@ -25,6 +25,16 @@ if [[ -n $maintenance ]]; then
         sha256sum "$src/$extra" >> "$out/baseline.sha256"
     done
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-maintenance.patch"
+fi
+if [[ $maintenance == --usb-retention || $maintenance == --pcie-retention ]]; then
+    extra=drivers/clk/qcom/gcc-sc8180x.c
+    mkdir -p "$out/overlay/$(dirname "$extra")"
+    cp "$src/$extra" "$out/overlay/$extra"
+    sha256sum "$src/$extra" >> "$out/baseline.sha256"
+    patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-sc8180x-usb-retention.patch"
+    if [[ $maintenance == --pcie-retention ]]; then
+        patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-sc8180x-pcie-retention.patch"
+    fi
 fi
 if [[ $maintenance == --checkpoints ]]; then
     extra=kernel/printk/printk.c

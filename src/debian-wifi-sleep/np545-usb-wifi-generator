@@ -1,0 +1,8 @@
+#!/bin/sh
+# systemd runs generators on boot and daemon-reload.
+set -eu
+if grep -Eq '(^|[[:space:]])np545\.sleepusb=1([[:space:]]|$)' /proc/cmdline; then
+    directory=$1/systemd-suspend.service.d
+    mkdir -p "$directory"
+    ln -sf /usr/lib/np545xla-wifi-sleep/91-np545-wifi-sleep.conf "$directory/91-np545-wifi-sleep.conf"
+fi

@@ -37,6 +37,10 @@ def main():
     runtime=meta.get('runtime_files',{})
     checkpoint=meta.get('marker')=='np545.sleepcheck=1'
     dropin='96-sleep-checkpoints.conf' if checkpoint else '95-sleep-maintenance.conf'
+    usb_retention=meta.get('marker')=='np545.sleepusb=1'
+    if usb_retention: dropin='97-sleep-usb-retention.conf'
+    pcie_retention=meta.get('marker')=='np545.sleeppcie=1'
+    if pcie_retention: dropin='98-sleep-pcie-retention.conf'
     for source,target in runtime.items():
         assert target.startswith('/usr/lib/np545xla-sleep-maintenance/'+meta['image']+'/') or target=='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
         assert '..' not in Path(target).parts and '..' not in Path(source).parts
@@ -46,10 +50,15 @@ def main():
         sha,name=line.split('  ',1);assert re.fullmatch('[a-f0-9]{64}',sha)
         path=Path(name);assert not path.is_absolute() and '..' not in path.parts
         assert digest(b/path)==sha,name
+    wifi_package=meta.get('wifi_sleep_package')
+    if wifi_package:
+        assert usb_retention and wifi_package=='np545xla-usb-retention-wifi-sleep_1.0-1_all.deb'
+        assert command('dpkg-deb','-f',str(b/wifi_package),'Package')=='np545xla-usb-retention-wifi-sleep'
+        assert digest(b/wifi_package)+'  '+wifi_package in (b/'SHA256SUMS').read_text().splitlines()
     assert command('uname','-r')=='7.0.0'
     assert Path('/sys/class/dmi/id/product_name').read_text().strip()=='Galaxy Book Go 5G'
     allowed_notes={meta['before_kernel_notes_sha256']}
-    if checkpoint and a.action=='arm':
+    if (checkpoint or usb_retention or pcie_retention) and a.action=='arm':
         allowed_notes.add(meta['kernel_notes_sha256'])
     assert digest(Path('/sys/kernel/notes')) in allowed_notes
     assert command('findmnt','-no','UUID','/')=='aeb13805-ba45-4385-8a98-067b839ca579'
@@ -85,6 +94,13 @@ def main():
             for f in (m/'boot').glob('np545-*.env'):
                 assert re.fullmatch(r'np545_[a-z0-9]+_once=0',grub(f,'list')),str(f)
             if a.action!='check':
+                if wifi_package:
+                    if a.action=='install':
+                        subprocess.run(['dpkg','-i',str(b/wifi_package)],check=True)
+                    pkg='np545xla-usb-retention-wifi-sleep'
+                    version=command('dpkg-deb','-f',str(b/wifi_package),'Version')
+                    assert command('dpkg-query','-W','-f=${Status} ${Version}',pkg)=='install ok installed '+version
+                    assert not command('dpkg','--verify',pkg)
                 subprocess.run(['mount','-o','remount,rw',str(m)],check=True)
                 if a.action=='install':
                     image=Path(meta['image_path']);assert not image.exists() or digest(image)==meta['image']

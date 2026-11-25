@@ -12,7 +12,7 @@ def digest(path):
 
 def main():
     flags = Path('/proc/cmdline').read_text().split()
-    if not {'np545.sleepcharge=1', 'np545.sleepcheck=1'}.intersection(flags):
+    if not {'np545.sleepcharge=1', 'np545.sleepcheck=1', 'np545.sleepusb=1', 'np545.sleeppcie=1'}.intersection(flags):
         return
     bundle = Path(__file__).resolve().parent
     meta = json.loads((bundle/'runtime.json').read_text())

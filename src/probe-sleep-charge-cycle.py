@@ -140,6 +140,70 @@ def check_stage(stage, before, after, log):
     return samples
 
 
+def usb_root_device():
+    device = os.stat('/').st_dev
+    block = Path(f'/sys/dev/block/{os.major(device)}:{os.minor(device)}').resolve(strict=True)
+    for parent in block.parents:
+        if (parent/'idVendor').is_file():
+            return {'path': str(parent), 'busnum': (parent/'busnum').read_text().strip(),
+                    'devnum': (parent/'devnum').read_text().strip()}
+    raise RuntimeError('root filesystem has no USB device ancestor')
+
+
+def usb_resume_report(log, before, after):
+    pattern = re.compile(r'xHC error in resume|root hub lost power or was reset|'
+                         r'host controller not responding|HC died|USB disconnect|'
+                         r'reset (?:low-speed|full-speed|high-speed|SuperSpeed(?: Plus)?)(?: Gen [\d.x]+)? USB device|'
+                         r'I/O error, dev |Buffer I/O error on dev ', re.I)
+    errors = [line for line in log.splitlines() if pattern.search(line)]
+    complete = 'PM: suspend entry (s2idle)' in log and 'PM: suspend exit' in log
+    return dict(before=before, after=after, kernel_errors=errors, complete_log=complete,
+                passed=complete and before == after and not errors)
+
+
+def wifi_pcie_link():
+    """Read live PCI configuration plus the negotiated link on both sides."""
+    endpoint = Path('/sys/bus/pci/devices/0000:01:00.0')
+    result = {}
+    try:
+        endpoint = endpoint.resolve(strict=True)
+        for role, dev in (('endpoint', endpoint), ('bridge', endpoint.parent)):
+            with (dev/'config').open('rb') as stream:
+                header = stream.read(4)
+            result[role] = {
+                'address': dev.name, 'config_id': header.hex(),
+                'driver': (dev/'driver').resolve(strict=True).name,
+                'speed': (dev/'current_link_speed').read_text().strip(),
+                'width': int((dev/'current_link_width').read_text()),
+            }
+    except (OSError, ValueError) as error:
+        result['error'] = str(error)
+    return result
+
+
+def wifi_pcie_ready(link):
+    for role, config_id, driver in (('endpoint', 'cb170111', 'ath11k_pci'),
+                                    ('bridge', 'cb170901', 'pcieport')):
+        row = link.get(role, {})
+        if (row.get('config_id') != config_id or row.get('driver') != driver
+                or row.get('width') != 1
+                or not re.fullmatch(r'[1-9]\d*(?:\.\d+)? GT/s(?: PCIe)?', row.get('speed', ''))):
+            return False
+    return True
+
+
+def wifi_pcie_report(log, before, after):
+    failures = re.compile(r'link (?:is |went )?down|link (?:never came up|training failed)|'
+                          r'device inaccessible|PCI_STATUS read failed|AER:.*Uncorrected|'
+                          r'Data Link Layer Link Active not set', re.I)
+    wifi_pci_ids = ('0000:01:00.0', '0000:00:00.0', '1c00000.pcie')
+    errors = [line for line in log.splitlines()
+              if any(device in line for device in wifi_pci_ids) and failures.search(line)]
+    complete = 'PM: suspend entry (s2idle)' in log and 'PM: suspend exit' in log
+    return dict(before=before, after=after, kernel_errors=errors, complete_log=complete,
+                passed=complete and wifi_pcie_ready(before) and before == after and not errors)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', choices=('preflight', 'freezer', 'devices', 'platform', 'rtc', 'mark', 'recover', 'rtc-two'))
@@ -153,7 +217,10 @@ def main():
     if args.stage == 'rtc-two':
         require(args.retention and json.loads((args.retention/'verified.json').read_text()) == retention_identity(),
                 'verify the warm-reboot marker on the current boot first')
-    require(set(Path('/proc/cmdline').read_text().split()) & {'np545.sleepcharge=1','np545.sleepcheck=1'}, 'not a charging test entry')
+    flags = Path('/proc/cmdline').read_text().split()
+    require(set(flags) & {'np545.sleepcharge=1','np545.sleepcheck=1','np545.sleepusb=1','np545.sleeppcie=1'}, 'not a charging test entry')
+    check_pcie = 'np545.sleeppcie=1' in flags and args.stage in ('preflight', 'rtc', 'platform')
+    check_usb = 'np545.sleepusb=1' in flags and args.stage in ('rtc', 'platform')
     require('[s2idle]' in (PM/'mem_sleep').read_text() and '[none]' in (PM/'pm_test').read_text(),
             'unexpected PM settings')
     require((RTC/'name').read_text().startswith('rtc-pm8xxx ') and
@@ -165,12 +232,17 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         before = capture()
         require(healthy(before) and not before['alarm'], 'charger not ready or RTC alarm in use')
+        if check_pcie:
+            before['wifi_pcie'] = wifi_pcie_link()
+            require(wifi_pcie_ready(before['wifi_pcie']), f'Wi-Fi PCIe link not ready: {before["wifi_pcie"]}')
         if args.stage == 'preflight':
             print(json.dumps(before))
             return
         require(args.output is not None, 'choose a fresh evidence directory')
         out = args.output
         out.mkdir(parents=True, exist_ok=False)
+        if check_usb:
+            before['usb_root'] = usb_root_device()
         save(out/'before.json', before)
         cursor = run('journalctl', '-b', '-k', '-n1', '--show-cursor', '--no-pager').split('-- cursor: ')[-1]
         require(cursor.startswith('s='), 'missing kernel journal cursor')
@@ -198,6 +270,14 @@ def main():
         run('journalctl', '--sync')
         log = run('journalctl', '-b', '-k', '--after-cursor', cursor, '--no-pager', '-o', 'short-monotonic')
         (out/'kernel.log').write_text(log+'\n')
+        if check_usb:
+            usb = usb_resume_report(log, before['usb_root'], usb_root_device())
+            save(out/'usb-resume.json', usb)
+            require(usb['passed'], 'USB resume did not pass; see usb-resume.json and kernel.log')
+        if check_pcie:
+            link = wifi_pcie_report(log, before['wifi_pcie'], wifi_pcie_link())
+            save(out/'pcie-resume.json', link)
+            require(link['passed'], 'Wi-Fi PCIe resume did not pass; see pcie-resume.json and kernel.log')
         samples = check_stage(args.stage, before, recovered, log)
         result = dict(stage=args.stage, elapsed_s=after['boottime']-before['boottime'],
                       rtc_irq_delta=after['rtc_irq_count']-before['rtc_irq_count'], samples=samples)

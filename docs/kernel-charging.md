@@ -179,3 +179,37 @@ M5插回补验完成：2026-11-17 13:22:51–13:27:51（Asia/Shanghai），当�
 及真实睡眠仍未验收，睡眠持续充电仍未实现。原始样本、最终状态与逐项核验位于
 `output/kernel-charging-20261117/device/records/detached-fix-replug/`和
 `device/detached-fix-replug-final.json`。不要把此前包的充电时长计入本版。
+
+## 12 V 持续充电真机验收（2026-11-19）
+
+普通 Latest 使用 `np545xla-kernel-charge 7.0.0-3`，现场模块文件 SHA256
+与上面的 `02666894…a7307b` 一致。北京时间 17:53:54–18:03:54 保持开盖、
+使用已经建立的 12 V PD 合约。每 5 秒左右读取一次标准电源属性，结果如下。
+
+| 项目 | 10 分钟观察结果 |
+| --- | --- |
+| 输入 | 121 个样本均在线、12 V，输入限流 3000 mA，电池目标 1024 mA |
+| 实际充电 | 121 个样本全部为 +1072 至 +1074 mA，电量从 7% 到 11%，容量从 370 到 562 mAh，增加 192 mAh |
+| 控制与温度 | 全程 `charging-normal`，`error=0`、`stop_error=0`，电池温度 26.6–27.2 °C |
+| 运行连续性 | 启动编号和充电服务 InvocationID 一致，样本间隔最大 5.044 秒，结束后临时防休眠已释放 |
+
+本轮通过普通 Latest 的 **12 V 清醒持续充电**。测试开始时机器已在充电；
+12 V 物理拔插恢复和睡眠中的充电需分别验收。原始记录位于
+`output/lid-charge-20261119-1752/12v-awake-samples.jsonl`，同目录的
+`12v-awake-summary.json` 和 `12v-completion.txt` 保存独立核对结果及设备汇总。
+
+### 从 12 V 换到 15 V 的故障记录（2026-11-19）
+
+18:06 最后一次读到普通 Latest 在 12 V 正常充电。18:39:01 再次采集时，
+同一启动上驱动已进入 `fault-latched error=-67 stop_error=0 target_mA=0`。
+至 18:40:51 的 22 个样本均处于该状态，电池实际电流为 −727 至 −624 mA。
+标准输入电压属性返回 ENODATA。18:39:35 的 PD 观测为
+`state=0x19ff2415 read_error=0`。这两次采集之间没有覆盖拔插边沿，
+现有数据无法确定最先触发 ENOLINK 的检查或当时的 PD 合约。
+
+用户确认 15 V 电源已接稳后，正常重启进入已经安装的 USB retention 候选。
+18:41:36 读到 15 V PD、2300 mA 输入限流、1024 mA 目标和 +1071 mA
+电池实际电流，18:42:10 睡前采样仍正常。这次恢复发生在新启动上，
+原启动中的自动换接恢复没有通过。证据在
+`output/lid-charge-20261119-1752/` 的 `15v-switch.jsonl`、
+`adapter-switch-fault.txt`、`full-cycle-candidate.json` 和 `full-lid-before.json`。
