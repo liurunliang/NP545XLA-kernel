@@ -260,9 +260,9 @@ def main():
         require(args.retention and json.loads((args.retention/'verified.json').read_text()) == retention_identity(),
                 'verify the warm-reboot marker on the current boot first')
     flags = Path('/proc/cmdline').read_text().split()
-    require(set(flags) & {'np545.sleepcharge=1','np545.sleepcheck=1','np545.sleepusb=1','np545.sleeppcie=1'}, 'not a charging test entry')
+    require(set(flags) & {'np545.sleepcharge=1','np545.sleepcheck=1','np545.sleepusb=1','np545.sleepattach=1','np545.sleeppcie=1'}, 'not a charging test entry')
     check_pcie = 'np545.sleeppcie=1' in flags and args.stage in ('preflight', 'rtc', 'platform')
-    check_usb = 'np545.sleepusb=1' in flags and args.stage in ('rtc', 'platform')
+    check_usb = bool({'np545.sleepusb=1', 'np545.sleepattach=1'}.intersection(flags)) and args.stage in ('rtc', 'platform')
     require('[s2idle]' in (PM/'mem_sleep').read_text() and '[none]' in (PM/'pm_test').read_text(),
             'unexpected PM settings')
     require((RTC/'name').read_text().startswith('rtc-pm8xxx ') and

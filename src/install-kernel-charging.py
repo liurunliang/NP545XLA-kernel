@@ -42,6 +42,8 @@ DROPINS = {
 }
 USB_DROPIN = '97-sleep-usb-retention.conf'
 USB_MARKER = 'np545.sleepusb=1'
+ATTACH_MARKER = 'np545.sleepattach=1'
+SLEEP_LOADERS = {USB_MARKER: USB_DROPIN, ATTACH_MARKER: '99-sleep-input-attach.conf'}
 RUNTIMES = 'usr/lib/np545xla-sleep-maintenance/'
 OVERRIDES = 'etc/systemd/system/np545-kernel-charge.service.d/'
 
@@ -96,6 +98,8 @@ def verify(bundle):
     if not isinstance(sleep_maint, dict):
         raise ValueError('invalid sleep-maintenance metadata')
     expected_checks = BASE_CHECKS | (SLEEP_CHECKS if sleep_maint else set())
+    if any(entry.get('marker') == ATTACH_MARKER for entry in sleep_maint.values()):
+        expected_checks = expected_checks | {'qemu_sleep_menu'}
     if set(tests['passed_checks']) != expected_checks:
         raise ValueError('offline evidence incomplete')
     if len(list(bundle.glob('*.deb'))) != 1 or not meta.get('kernel_notes_sha256'):
@@ -104,6 +108,8 @@ def verify(bundle):
         if any(Path(p).is_absolute() or '..' in Path(p).parts for p in meta[group]):
             raise ValueError('unsafe deployment path')
     for image_id, entry in sleep_maint.items():
+        if entry.get('marker', USB_MARKER) not in SLEEP_LOADERS:
+            raise ValueError('unknown sleep-maintenance boot marker')
         if not re.fullmatch(r'[a-f0-9]{64}', image_id):
             raise ValueError('invalid sleep-maintenance image id')
         prefix = 'usr/lib/np545xla-sleep-maintenance/' + image_id + '/'
@@ -127,8 +133,8 @@ class Installer:
 
     def path(self, name): return self.root / str(name).lstrip('/')
 
-    def command(self, args, check=True, timeout=40):
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    def command(self, args, check=True, timeout=40, env=None):
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
         if self.log:
             with self.log.open('a') as f:
                 f.write(json.dumps(dict(args=args, code=r.returncode, stdout=r.stdout, stderr=r.stderr)) + '\n')
@@ -163,7 +169,9 @@ class Installer:
                 raise ValueError('old migration file was modified: ' + name)
         sleep_entries = meta.get('sleep_maintenance', {})
         allowed = dict(DROPINS)
-        allowed[USB_DROPIN] = set(sleep_entries)
+        for marker, name in SLEEP_LOADERS.items():
+            allowed[name] = {image for image, entry in sleep_entries.items()
+                             if entry.get('marker', USB_MARKER) == marker}
         # Reject unknown service overrides rather than deleting someone else's configuration.
         for unit in ('np545-gpiocharge', 'np545-power-supply', 'np545-kernel-charge'):
             for base in ('etc', 'run'):
@@ -181,7 +189,7 @@ class Installer:
                     raise ValueError('unreviewed service override: ' + str(override))
         sleep_targets = []
         active_image = None
-        usb_boot = USB_MARKER in self.path('proc/cmdline').read_text().split()
+        boot_markers = set(self.path('proc/cmdline').read_text().split()).intersection(SLEEP_LOADERS)
         for image_id, entry in sleep_entries.items():
             folder = self.path('usr/lib/np545xla-sleep-maintenance/' + image_id)
             if running_notes == entry['kernel_notes_sha256'] and not folder.is_dir():
@@ -195,11 +203,13 @@ class Installer:
                     p = self.path(rel)
                     if not p.is_file() or p.is_symlink() or digest(p) != sha:
                         raise ValueError('sleep-maintenance runtime file modified or missing: ' + rel)
-                dropin = self.path(OVERRIDES + USB_DROPIN)
+                dropin = self.path(OVERRIDES + SLEEP_LOADERS[entry.get('marker', USB_MARKER)])
                 if not dropin.is_file() or dropin.is_symlink() or dropin.read_text() != loader_config(image_id):
                     raise ValueError('missing or mismatched USB sleep loader: ' + str(dropin))
-                sleep_targets.append(image_id)
-        if usb_boot != bool(active_image):
+                if entry.get('files'):
+                    sleep_targets.append(image_id)
+        expected_marker = {sleep_entries[active_image].get('marker', USB_MARKER)} if active_image else set()
+        if boot_markers != expected_marker:
             raise ValueError('USB boot marker and running kernel identity disagree')
         deb = next(bundle.glob('*.deb'))
         info = self.command(['dpkg-deb', '-f', str(deb), 'Package', 'Version', 'Architecture']).stdout
@@ -265,6 +275,13 @@ class Installer:
         lock_path = self.path('run/np545-daily-boot.lock')
         with lock_path.open('a') as lock, ExitStack() as cleanup:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            frontend = cleanup.enter_context(self.path('var/lib/dpkg/lock-frontend').open('a+b'))
+            # Serialize with apt before stopping the active writer, for the
+            # complete handoff. dpkg itself still acquires its database lock.
+            try:
+                fcntl.lockf(frontend, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError('dpkg frontend is busy; retry after the current package operation') from exc
             return self.install_locked(bundle, cleanup)
 
     def install_locked(self, bundle, cleanup):
@@ -292,7 +309,8 @@ class Installer:
             for name in meta['retired_files']:
                 self.path(name).unlink(missing_ok=True)
             self.command(['systemctl', 'daemon-reload'])
-            self.command(['dpkg', '--auto-deconfigure', '--install', str(next(bundle.glob('*.deb')))], timeout=180)
+            self.command(['dpkg', '--auto-deconfigure', '--install', str(next(bundle.glob('*.deb')))],
+                         timeout=180, env={**os.environ, 'DPKG_FRONTEND_LOCKED': '1'})
             for name, sha in meta['installed_files'].items():
                 if digest(self.path(name)) != sha:
                     raise RuntimeError('installed file mismatch: ' + name)

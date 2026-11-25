@@ -163,12 +163,25 @@ int nc_read_pd(struct nc_controller *c, struct nc_pd *pd)
 	}
 	return -ERANGE;
 }
+static int link_failure(struct nc_controller *c, const char *check,
+			const struct nc_pd *pd, int ac, int sw)
+{
+	if (!c->fault)
+		c->link_failure = (struct nc_link_failure) {
+			.check = check, .stamp_ms = c->ops->now(c->ctx),
+			.pd_state = pd ? pd->state : c->last_pd_state,
+			.expected_mv = c->pd.mv, .observed_mv = pd ? pd->mv : 0,
+			.ac_present = ac, .switches = sw, .battery_ma = c->sample.current_ma,
+		};
+	return -ENOLINK;
+}
 static int same_pd(struct nc_controller *c, int mv)
 {
 	struct nc_pd pd;
 	TRY(nc_read_pd(c, &pd));
 	return pd.ready && pd.mv == mv && pd.pdo == c->pd.pdo &&
-		pd.wanted_index == c->pd.wanted_index ? 0 : -ENOLINK;
+		pd.wanted_index == c->pd.wanted_index ? 0 :
+		link_failure(c, "contract-recheck", &pd, -1, -1);
 }
 static int switches(struct nc_controller *c)
 {
@@ -283,7 +296,7 @@ static int detached(struct nc_controller *c)
 {
 	TRY(nc_stop(c)); TRY(sample(c));
 	if (c->sample.current_ma >= 0)
-		return -ENOLINK;
+		return link_failure(c, "detach-current", NULL, -1, -1);
 	memset(&c->policy, 0, sizeof(c->policy));
 	memset(&c->pd, 0, sizeof(c->pd));
 	c->adopted = c->requested = c->recovering = false;
@@ -318,6 +331,35 @@ static int idle_input(struct nc_controller *c)
 	c->valid = true;
 	return 0;
 }
+static bool quiet_pd(int ret)
+{
+	return ret == -ENXIO || ret == -EREMOTEIO;
+}
+
+static bool unattached_source(int ret, const struct nc_pd *pd)
+{
+	return ret == -EPERM && (pd->state & PD_BAD) == (1U << 25) &&
+		!(pd->state & (1U << 24));
+}
+
+/* After a known live sleep contract, IC10 can power down before the RTC
+ * callback reads its edge. Prove removal from independent, fresh BQ/SBS
+ * observations. Never use a missing I2C response to clear a prior fault.
+ */
+static int sleep_offline(struct nc_controller *c, int pd_error)
+{
+	int ret;
+
+	if (!c->sleeping || !c->adopted || c->fault || !quiet_pd(pd_error))
+		return pd_error;
+	ret = idle_input(c);
+	if (ret)
+		return ret;
+	if (!c->valid || c->sample.current_ma >= 0)
+		return pd_error;
+	return detached(c);
+}
+
 static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refresh)
 {
 	struct nc_pd pd;
@@ -333,16 +375,16 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		return detached(c);
 	if (c->fault)
 		return c->fault;
+	if (c->sleeping && c->adopted && quiet_pd(ret))
+		return sleep_offline(c, ret);
 	if (!c->adopted && !c->deadline &&
-	    (ret == -ENXIO || ret == -EREMOTEIO ||
-	     (ret == -EPERM && (pd.state & PD_BAD) == (1U << 25) &&
-	      !(pd.state & (1U << 24)))))
+	    (quiet_pd(ret) || unattached_source(ret, &pd)))
 		return idle_input(c);
 	TRY(ret);
 	if (!pd.ready) {
 		TRY(nc_stop(c)); c->valid = false;
 		if (c->adopted)
-			return -ENOLINK;
+			return link_failure(c, "sink-ready-lost", &pd, -1, -1);
 		if (!c->deadline)
 			c->deadline = now + 10000;
 		if (now >= c->deadline)
@@ -383,7 +425,7 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 	ac = present(c); sw = switches(c); TRY(ac); TRY(sw);
 	if (!ac || !sw) {
 		if (now < c->settle_until) { c->state = NC_SETTLING; return 0; }
-		return -ENOLINK;
+		return link_failure(c, "input-path", &pd, ac, sw);
 	}
 	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
 			   c->voltage_ceiling, &voltage, &state);
@@ -450,6 +492,23 @@ static bool sleep_ready(struct nc_controller *c)
 		return false;
 	}
 }
+/* The GPIO-only sleep path has no periodic watchdog service. Only enter it
+ * from a known idle session with fresh evidence that the pack is discharging.
+ * Return zero when the regular RTC/stop path should handle this state.
+ */
+int nc_sleep_input_idle(struct nc_controller *c)
+{
+	if (!c->valid || c->state != NC_WAIT_INPUT || c->adopted || c->requested ||
+	    c->fault || c->sleeping || c->target || c->deadline)
+		return 0;
+	/* On unplug the BQ can restore its 3250 mA input setting before
+	 * the next GPIO watch. Re-read the allowed offline configuration,
+	 * AC twice and the pack, just as the awake idle path does.
+	 */
+	TRY(idle_input(c));
+	return c->valid && !c->target && c->sample.current_ma < 0;
+}
+
 int nc_sleep_prepare(struct nc_controller *c)
 {
 	int ret;
@@ -466,6 +525,80 @@ int nc_sleep_prepare(struct nc_controller *c)
 	c->sleep_deadline = c->ops->now(c->ctx) + NC_SLEEP_MAX_GAP_MS;
 	return 0;
 }
+/* Entered only after a uniquely attributed cable IRQ with the normal driver
+ * quiesced. GPIO IRQ handling remains masked here; ACK and select share the
+ * controller lock. The coordinator owns the first alarm before we may charge.
+ */
+int nc_sleep_attach(struct nc_controller *c, bool rtc_armed, bool (*wake_pending)(void))
+{
+	u64 start = c->ops->now(c->ctx);
+	int ret = -EBUSY, stopped;
+	bool detach;
+
+	if (!rtc_armed || c->fault || c->target || c->sleeping ||
+	    (c->state != NC_WAIT_INPUT && c->state != NC_NEGOTIATING &&
+	     c->state != NC_SETTLING && c->state != NC_RECOVERY))
+		goto stop;
+	for (;;) {
+		struct nc_pd pd;
+		u64 now = c->ops->now(c->ctx);
+
+		if (wake_pending()) {
+			ret = -EINTR;
+			goto stop;
+		}
+		if (now < start || now - start >= 10000) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		ret = nc_ack(c, &detach);
+		if (!ret && detach) {
+			ret = nc_step(c, true);
+			if (!ret)
+				ret = -ENODEV;
+			goto stop;
+		}
+		/* Before adoption a newly powered IC10 may still be asleep or in
+		 * transition. Wait under the same absolute deadline at zero mA.
+		 * The normal step independently rechecks the contract before writes.
+		 */
+		if (!c->adopted && quiet_pd(ret))
+			goto wait;
+		if (ret)
+			break;
+		ret = nc_read_pd(c, &pd);
+		if (!c->adopted && (quiet_pd(ret) || ret == -EAGAIN || unattached_source(ret, &pd)))
+			goto wait;
+		if (ret)
+			break;
+		ret = nc_step(c, false);
+		if (ret)
+			break;
+		if (sleep_ready(c)) {
+			if (wake_pending()) {
+				ret = -EINTR;
+				goto stop;
+			}
+			c->sleeping = true;
+			c->sleep_deadline = c->ops->now(c->ctx) + NC_SLEEP_MAX_GAP_MS;
+			return 0;
+		}
+wait:
+		c->ops->delay(c->ctx, 100);
+	}
+	if (!c->fault)
+		c->fault = ret;
+stop:
+	stopped = nc_stop(c);
+	if (stopped && !c->fault)
+		c->fault = stopped;
+	if (c->fault) {
+		c->valid = false;
+		c->state = NC_FAULT;
+	}
+	return stopped ? stopped : ret;
+}
+
 int nc_sleep_service(struct nc_controller *c, bool irq_detach)
 {
 	u64 now = c->ops->now(c->ctx);
@@ -489,6 +622,26 @@ int nc_sleep_service(struct nc_controller *c, bool irq_detach)
 	c->sleep_deadline = c->ops->now(c->ctx) + NC_SLEEP_MAX_GAP_MS;
 	return 0;
 }
+int nc_sleep_poll(struct nc_controller *c)
+{
+	bool detach;
+	struct nc_pd pd;
+	int stopped, ret = nc_ack(c, &detach);
+
+	if (!ret)
+		return nc_sleep_service(c, detach);
+	if (quiet_pd(ret) && quiet_pd(nc_read_pd(c, &pd))) {
+		ret = sleep_offline(c, ret);
+		if (!ret)
+			return -EAGAIN;
+	}
+	c->fault = ret;
+	c->valid = false;
+	c->state = NC_FAULT;
+	stopped = nc_stop(c);
+	return stopped ? stopped : ret;
+}
+
 int nc_sleep_finish(struct nc_controller *c, bool irq_detach)
 {
 	int ret = nc_sleep_service(c, irq_detach);

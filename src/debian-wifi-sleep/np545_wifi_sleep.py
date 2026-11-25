@@ -66,7 +66,7 @@ def boot_id(host):
 
 
 def enabled(host):
-    active = 'np545.sleepusb=1' in host.path('/proc/cmdline').read_text().split()
+    active = bool({'np545.sleepusb=1', 'np545.sleepattach=1'}.intersection(host.path('/proc/cmdline').read_text().split()))
     return active, 'USB retention entry' if active else 'ordinary boot entry'
 
 

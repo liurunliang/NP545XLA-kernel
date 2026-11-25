@@ -78,6 +78,16 @@ class LoaderTests(unittest.TestCase):
         loader.main()
         self.assertEqual(len(self.calls), 3)
 
+    def test_attach_candidate_isolated_from_usb_candidate(self):
+        self.meta['marker'] = 'np545.sleepattach=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        self.put('/proc/cmdline', b'np545.sleepusb=1')
+        loader.main()
+        self.assertFalse(self.calls)
+        self.put('/proc/cmdline', b'np545.sleepattach=1')
+        loader.main()
+        self.assertEqual(len(self.calls), 3)
+
     def test_pcie_candidate_isolated_from_usb_candidate(self):
         self.meta['marker'] = 'np545.sleeppcie=1'
         (self.bundle/'runtime.json').write_text(json.dumps(self.meta))

@@ -13,6 +13,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #ifdef NP545_S2IDLE_MAINTENANCE
@@ -60,6 +61,10 @@ struct np545_charger {
 	bool suspended, removing;
 #ifdef NP545_S2IDLE_MAINTENANCE
 	bool maintenance_registered, maintenance_resumed;
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	bool watching_input;
+	bool input_entered_noirq;
+#endif
 	unsigned int test_cycles;
 	struct s2idle_maintenance_ops maintenance_ops;
 	unsigned int maintenance_cycles;
@@ -162,6 +167,25 @@ static irqreturn_t event_irq(int irq, void *data)
 	int ret;
 
 	mutex_lock(&c->lock);
+	/* The threaded replay after resume_noirq accounts the one GPIO
+	 * wake. Bus access waits for the coordinator after resume_early.
+	 */
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	if (c->suspended && c->watching_input && !c->removing) {
+		/* TLMM latches falling edges even while masked. If a replay
+		 * reaches us before suspend_device_irqs(), a released pin means
+		 * there is no unacknowledged IC10 event. Never filter a hardware
+		 * wake replayed from noirq, or a low/unreadable GPIO. This reads
+		 * the SoC GPIO only; the PD mailbox stays untouched here.
+		 */
+		if (!READ_ONCE(c->input_entered_noirq) && irq_level(c) > 0) {
+			dev_info(c->dev, "sleep input: discarded released GPIO101 edge before noirq\n");
+			goto out;
+		}
+		pm_wakeup_event(c->dev, 0);
+		goto out;
+	}
+#endif
 	if (c->suspended || c->removing)
 		goto out;
 	if (now - c->irq_window >= 1000) {
@@ -277,9 +301,24 @@ static ssize_t pd_observation_show(struct device *dev, struct device_attribute *
 	mutex_unlock(&c->lock);
 	return len;
 }
+static ssize_t link_failure_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+	struct nc_link_failure f;
+
+	mutex_lock(&c->lock);
+	f = c->core.link_failure;
+	mutex_unlock(&c->lock);
+	if (!f.check)
+		return sysfs_emit(buf, "none\n");
+	return sysfs_emit(buf, "%s at_ms=%llu pd=0x%08x expected_mV=%d observed_mV=%d ac=%d switches=%d battery_mA=%d\n",
+			  f.check, f.stamp_ms, f.pd_state, f.expected_mv, f.observed_mv,
+			  f.ac_present, f.switches, f.battery_ma);
+}
+static DEVICE_ATTR_RO(link_failure);
 static DEVICE_ATTR_RO(pd_observation);
 static DEVICE_ATTR_RO(control_state);
-static struct attribute *attributes_attrs[] = { &dev_attr_control_state.attr, &dev_attr_pd_observation.attr, NULL };
+static struct attribute *attributes_attrs[] = { &dev_attr_control_state.attr, &dev_attr_pd_observation.attr, &dev_attr_link_failure.attr, NULL };
 ATTRIBUTE_GROUPS(attributes);
 
 static void release_client(void *client) { i2c_unregister_device(client); }
@@ -334,6 +373,86 @@ static void stop_action(void *data)
 		dev_err(c->dev, "charge stop could not be verified: %d; watchdog remains enabled\n", ret);
 }
 #ifdef NP545_S2IDLE_MAINTENANCE
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+static void unwatch_input(void *data)
+{
+	struct np545_charger *c = data;
+
+	synchronize_irq(c->irq);
+	disable_irq(c->irq);
+	disable_irq_wake(c->irq);
+	mutex_lock(&c->lock);
+	c->watching_input = false;
+	mutex_unlock(&c->lock);
+}
+
+static int watch_input(void *data)
+{
+	struct np545_charger *c = data;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (!c->suspended || c->removing || c->test_cycles || !device_may_wakeup(c->dev)) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
+	ret = nc_sleep_input_idle(&c->core);
+	if (ret > 0) {
+		ret = enable_irq_wake(c->irq);
+		if (!ret)
+			ret = 1;
+	}
+	if (ret < 0)
+		dev_info(c->dev, "sleep input: idle check failed %d\n", ret);
+	mutex_unlock(&c->lock);
+	if (ret <= 0)
+		return ret;
+
+	enable_irq(c->irq);
+	/* Flush any masked falling edge from the preceding PD session before
+	 * attributing future interrupts. An unacknowledged attach holds GPIO
+	 * low and is caught by the level check across this boundary.
+	 */
+	synchronize_irq(c->irq);
+	mutex_lock(&c->lock);
+	WRITE_ONCE(c->input_entered_noirq, false);
+	c->watching_input = true;
+	mutex_unlock(&c->lock);
+	/* A line asserted across the arm boundary may have lost its edge.
+	 * Return to the live driver instead of sleeping over a pending input.
+	 */
+	ret = irq_level(c);
+	if (ret <= 0) {
+		dev_info(c->dev, "sleep input: GPIO101 level %d at arm boundary\n", ret);
+		unwatch_input(c);
+		return ret < 0 ? ret : -EAGAIN;
+	}
+	dev_info(c->dev, "sleep input: GPIO101 armed, charge target zero\n");
+	return 1;
+}
+
+static bool input_attached(void *data, bool rtc_armed)
+{
+	struct np545_charger *c = data;
+	int ret;
+
+	mutex_lock(&c->lock);
+	ret = nc_sleep_attach(&c->core, rtc_armed, pm_wakeup_pending);
+	dev_info(c->dev, "sleep input: GPIO101 %s input=%d mV target=%d mA actual=%d mA error=%d stop=%d\n",
+		 nc_state_name(c->core.state), c->core.pd.mv, c->core.target,
+		 c->core.sample.current_ma, ret, c->core.stop_error);
+	if (c->core.stop_error)
+		pm_system_wakeup();
+	mutex_unlock(&c->lock);
+	return !ret;
+}
+
+static void release_input_wakeup(void *data)
+{
+	device_init_wakeup(data, false);
+}
+#endif
+
 static bool maintenance_begin(void *data)
 {
 	struct np545_charger *c = data;
@@ -344,6 +463,15 @@ static bool maintenance_begin(void *data)
 	if (c->test_cycles == 1)
 		dev_info(c->dev, "single-cycle test: RTC armed, preparing charger\n");
 	ret = c->suspended && !c->removing ? nc_sleep_prepare(&c->core) : -EBUSY;
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	/* The cable can arrive while normal devices are entering suspend. The
+	 * RTC is already armed here. Continue the same request and deadline.
+	 */
+	if (ret == -EAGAIN && !c->core.fault &&
+	    (c->core.state == NC_NEGOTIATING || c->core.state == NC_SETTLING ||
+	     c->core.state == NC_RECOVERY))
+		ret = nc_sleep_attach(&c->core, true, pm_wakeup_pending);
+#endif
 	if (c->test_cycles == 1)
 		dev_info(c->dev, "single-cycle test: prepare returned %d\n", ret);
 	mutex_unlock(&c->lock);
@@ -352,21 +480,13 @@ static bool maintenance_begin(void *data)
 static bool maintenance_again(void *data)
 {
 	struct np545_charger *c = data;
-	bool detached = false, repeat;
+	bool repeat;
 	int ret;
 
 	mutex_lock(&c->lock);
 	if (c->test_cycles == 1)
 		dev_info(c->dev, "single-cycle test: RTC wake accepted, sampling charger\n");
-	ret = nc_ack(&c->core, &detached);
-	if (!ret)
-		ret = nc_sleep_service(&c->core, detached);
-	else {
-		nc_stop(&c->core);
-		c->core.fault = ret;
-		c->core.state = NC_FAULT;
-		c->core.valid = false;
-	}
+	ret = nc_sleep_poll(&c->core);
 	c->maintenance_cycles++;
 	dev_info(c->dev, "sleep maintenance %u: %s input=%d mV target=%d mA actual=%d mA temp=%d error=%d stop=%d voltage=%d mV\n",
 		 c->maintenance_cycles, nc_state_name(c->core.state), c->core.pd.mv,
@@ -480,6 +600,19 @@ static int probe(struct platform_device *pdev)
 		.begin = maintenance_begin, .again = maintenance_again, .end = maintenance_end,
 		.rtc_name = "rtc0", .period_seconds = NC_SLEEP_INTERVAL_MS / 1000, .data = c,
 	};
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, release_input_wakeup, dev);
+	if (ret)
+		return ret;
+	c->maintenance_ops.input_dev = dev;
+	c->maintenance_ops.input_irq = c->irq;
+	c->maintenance_ops.watch_input = watch_input;
+	c->maintenance_ops.unwatch_input = unwatch_input;
+	c->maintenance_ops.attached = input_attached;
+#endif
 	ret = s2idle_register_maintenance(&c->maintenance_ops);
 	if (!ret) {
 		c->maintenance_registered = true;
@@ -562,7 +695,21 @@ static int resume_driver(struct device *dev)
 	queue_delayed_work(system_freezable_wq, &c->work, 0);
 	return 0;
 }
-static DEFINE_SIMPLE_DEV_PM_OPS(pm_ops, suspend_driver, resume_driver);
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+static int charger_suspend_noirq(struct device *dev)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+
+	WRITE_ONCE(c->input_entered_noirq, true);
+	return 0;
+}
+#endif
+static const struct dev_pm_ops pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(suspend_driver, resume_driver)
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	.suspend_noirq = charger_suspend_noirq,
+#endif
+};
 static struct platform_driver driver = {
 	.probe = probe, .remove = remove_driver, .shutdown = shutdown_driver,
 	.driver = { .name = "np545-charger", .pm = pm_sleep_ptr(&pm_ops),

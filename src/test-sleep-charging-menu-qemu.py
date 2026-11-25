@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot a GRUB-only probe disk twice; never boots or modifies Samsung hardware."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -43,7 +44,20 @@ def flag():
 
 assert flag() == "1"
 results = []
-for label, expected in (("armed", "Debian-"+entry), ("next-boot", "Debian-latest-media")):
+boots = [("armed", "Debian-"+entry), ("next-boot", "Debian-latest-media")]
+if marker == "np545.sleepattach=1":
+    boots.append(("usb-fallback", "Debian-sleep-usb-retention"))
+for label, expected in boots:
+    if label == "usb-fallback":
+        # Change only the fallback environment block in the temporary probe disk.
+        fallback = b"np545_sleepusb_once=0\n"
+        blocks = [m.start() for m in re.finditer(re.escape(header), data)
+                  if fallback in data[m.start():m.start()+1024]]
+        assert len(blocks) == 1
+        previous = data.index(fallback, blocks[0], blocks[0]+1024)
+        with disk.open("r+b") as f:
+            f.seek(previous + len(fallback) - 2)
+            f.write(b"1")
     variables = a.output / (label + ".vars.fd")
     shutil.copy2(firmware / "edk2-arm-vars.fd", variables)
     serial = a.output / (label + ".serial.log")
@@ -75,6 +89,9 @@ for label, expected in (("armed", "Debian-"+entry), ("next-boot", "Debian-latest
                 assert "NSLEEP_ARG="+marker in text
                 assert "NSLEEP_ARG=np545.gpiocharge=1" in text
                 assert "NSLEEP_ARG=systemd.mask=" not in text
+            elif label == "usb-fallback":
+                assert "NSLEEP_ARG=np545.sleepusb=1" in text
+                assert "NSLEEP_ARG="+marker not in text
             else:
                 assert "NSLEEP_ARG=np545.gpiocharge=1" in text
                 assert "NSLEEP_ARG="+marker not in text
@@ -85,10 +102,16 @@ for label, expected in (("armed", "Debian-"+entry), ("next-boot", "Debian-latest
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+    if label == "usb-fallback":
+        with disk.open("rb") as f:
+            f.seek(previous)
+            assert f.read(len(fallback)) == fallback, "fallback one-shot was not cleared"
     assert flag() == "0", "one-shot was not consumed before kernel handoff"
     results.append({"phase": label, "selected": expected, "saved_flag": flag()})
     print(json.dumps(results[-1]), flush=True)
 (a.output / "result.json").write_text(json.dumps({
     "passed": True, "boots": results,
+    "probe_disk_sha256": hashlib.sha256(a.disk.read_bytes()).hexdigest(),
+    "boot_metadata_sha256": hashlib.sha256(a.metadata.read_bytes()).hexdigest() if a.metadata else None,
     "scope": "Real GRUB menu selection and FAT one-shot writes. Test-only functions replace kernel preparation/handoff; no Linux or charging acceptance.",
 }, indent=2) + "\n")

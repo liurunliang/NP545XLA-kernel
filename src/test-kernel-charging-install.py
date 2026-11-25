@@ -38,8 +38,10 @@ class Mock(m.Installer):
         self.failure='';self.target=0;self.extra_removal=False;self.installed=False
         self.package=Path('usr/lib/modules/7.0.0/extra/np545_charger.ko')
 
-    def command(self,args,check=True,timeout=40):
+    def command(self,args,check=True,timeout=40,env=None):
         self.calls.append(args);out='';code=0
+        if args[0]=='dpkg':
+            assert env and env.get('DPKG_FRONTEND_LOCKED')=='1'
         if args[:2]==['uname','-r']:out='7.0.0'
         elif args[:2]==['systemctl','show']:out=self.states.get(args[2].removesuffix('.service'),'inactive')
         elif args[:2]==['systemctl','stop']:
@@ -85,6 +87,7 @@ class Tests(unittest.TestCase):
         write(self.root/'sys/kernel/notes','kernel-id')
         write(self.root/'proc/cmdline','np545.daily=1')
         (self.root/'run').mkdir()
+        (self.root/'var/lib/dpkg').mkdir(parents=True)
         for n in ('np545_battery','np545_power_supply'):(self.root/'sys/module'/n).mkdir(parents=True)
         old='etc/systemd/system/np545-gpiocharge.service.d/90-np545-daily-trial.conf'
         write(self.root/old,'reviewed-old-override')
@@ -113,6 +116,20 @@ class Tests(unittest.TestCase):
         write(self.root/'sys/kernel/notes','other-kernel')
         with self.assertRaises(ValueError):self.tool.install(self.bundle)
         self.assertFalse(any(v[:2]==['systemctl','stop'] for v in self.tool.calls))
+
+    def test_busy_frontend_preserves_running_writer(self):
+        script = ("import fcntl,sys; f=open(sys.argv[1],'a+b'); "
+                  "fcntl.lockf(f, fcntl.LOCK_EX); print('locked',flush=True); sys.stdin.read()")
+        with subprocess.Popen([sys.executable,'-c',script,str(self.root/'var/lib/dpkg/lock-frontend')],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as owner:
+            try:
+                self.assertEqual(owner.stdout.readline().strip(),'locked')
+                with self.assertRaisesRegex(RuntimeError,'dpkg frontend is busy'):
+                    self.tool.install(self.bundle)
+                self.assertEqual(self.tool.calls,[])
+            finally:
+                owner.stdin.close()
+        self.assertEqual(self.tool.install(self.bundle)['phase'],'installed')
 
     def test_unknown_override_untouched(self):
         p=self.root/'etc/systemd/system/np545-gpiocharge.service.d/local.conf';write(p,'mine')
@@ -204,6 +221,39 @@ class Tests(unittest.TestCase):
         self.assertEqual((live/'np545_charger.ko').read_bytes(),b'new-sleep-charger')
         self.assertEqual(json.loads((live/'runtime.json').read_text())['marker'],m.USB_MARKER)
 
+    def test_attach_runtime_update_preserves_fallback(self):
+        image, previous_dropin, _, live = self.sleep_fixture()
+        config = self.bundle/'PROVENANCE.json'
+        meta = json.loads(config.read_text())
+        entries = meta['sleep_maintenance']
+        entries[image]['marker'] = m.ATTACH_MARKER
+        attach_dropin = previous_dropin.with_name(m.SLEEP_LOADERS[m.ATTACH_MARKER])
+        previous_dropin.rename(attach_dropin)
+        fallback = 'b' * 64
+        prefix = m.RUNTIMES + fallback + '/'
+        write(previous_dropin, m.loader_config(fallback))
+        write(self.root/(prefix+'np545_charger.ko'), b'known-good')
+        notes = hashlib.sha256(b'previous-kernel').hexdigest()
+        meta['kernel_notes_sha256'].append(notes)
+        entries[fallback] = dict(marker=m.USB_MARKER, kernel_notes_sha256=notes,
+            files={}, preserved_files={prefix+'np545_charger.ko': hashlib.sha256(b'known-good').hexdigest()})
+        write(config, json.dumps(meta))
+        write(self.bundle/'OFFLINE.json', json.dumps(dict(passed=True,
+            passed_checks=sorted(m.BASE_CHECKS | m.SLEEP_CHECKS | {'qemu_sleep_menu'}))))
+        seal(self.bundle)
+        write(self.root/'proc/cmdline', m.ATTACH_MARKER)
+        before = self.tool.preflight(self.bundle)
+        self.assertEqual(before['sleep_targets'], [image])
+        self.assertEqual(before['active_sleep_image'], image)
+        write(self.root/'proc/cmdline', m.USB_MARKER)
+        write(self.root/'sys/kernel/notes', b'previous-kernel')
+        before = self.tool.preflight(self.bundle)
+        self.assertEqual(before['sleep_targets'], [image])
+        self.assertEqual(before['active_sleep_image'], fallback)
+        write(self.root/(prefix+'np545_charger.ko'), b'changed')
+        with self.assertRaisesRegex(ValueError, 'runtime file modified'):
+            self.tool.preflight(self.bundle)
+
     def test_missing_or_misdirected_usb_loader_precedes_stop(self):
         img,dropin,legacy,live=self.sleep_fixture()
         dropin.unlink()
@@ -275,7 +325,9 @@ class Tests(unittest.TestCase):
         write(old/'trial.EFI','original-EFI')
         for source,dst in targets.items():write(old/source,(self.root/dst.lstrip('/')).read_bytes())
         seal(old)
-        pack['pair_boot'](old,self.bundle,entry,metadata,SRC/'install-sleep-charging-boot.py')
+        evidence={'qemu_sleep_base': {'passed': True}}
+        pack['pair_boot'](old,self.bundle,entry,metadata,SRC/'install-sleep-charging-boot.py',evidence)
+        self.assertEqual(json.loads((self.bundle/'usb-boot/OFFLINE.json').read_text()),evidence)
         seal(self.bundle)
         self.tool.install(self.bundle)
         for source,dst in targets.items():

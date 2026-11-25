@@ -12,7 +12,7 @@ struct fake {
 	int regs[256], writes[256], line, sw, pd_mv, offer12, ack, selects, enters;
 	int fail_reg, fail_write, sample_error, invalid_readback, lp, bad_state, stuck;
 	int pd_reads, nowrites_nonzero, target_before_fail, irq_reads, irq_fail_at;
-	bool no_pd;
+	bool no_pd, accept_pdo;
 	u64 now;
 	struct nc_sample sample;
 };
@@ -61,7 +61,10 @@ static int pw(void *ctx,const u8 *data,unsigned int n)
 	case 0x92:CHECK(n==4);break;
 	case 0x91:CHECK(n==8 && data[4]==0 && data[6]==0 && data[7]==2);f->sw=data[5];f->regs[0x20]=0x8000;break;
 	case 3:CHECK(n==5);f->selects++;break;
-	case 2:CHECK(n==5 && data[4]==19);f->enters++;break;
+	case 2:CHECK(n==5 && data[4]==19);f->enters++;
+		if (f->accept_pdo)
+			f->pd_mv = f->offer12 ? 12000 : 15000;
+		break;
 	default:CHECK(0);
 	}
 	return 0;
@@ -212,6 +215,91 @@ static void run_tests(void)
 	setup(&f,&c,15000);f.line=0;f.lp=0x48;CHECK(nc_ack(&c,&detach)<0);CHECK(!f.ack);
 }
 /* Periodic maintenance must use the production policy, never stale telemetry. */
+static void test_input_wait(void)
+{
+	struct fake f;
+	struct nc_controller c;
+
+	setup(&f, &c, 12000);
+	CHECK(nc_sleep_input_idle(&c) == 0);
+	f.no_pd = true;
+	f.regs[0x20] = 0;
+	f.sample.current_ma = -750;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(nc_sleep_input_idle(&c) == 1);
+	f.regs[0x20] = 0x8000;
+	CHECK(nc_sleep_input_idle(&c) == 0);
+	f.regs[0x20] = 0;
+	f.sample.current_ma = 5;
+	CHECK(nc_sleep_input_idle(&c) == 0);
+	f.sample.current_ma = -750;
+	c.fault = -ENOLINK;
+	CHECK(nc_sleep_input_idle(&c) == 0);
+	CHECK(c.fault == -ENOLINK && f.regs[0x14] == 0);
+}
+
+static int wake_after;
+
+static bool pending_wake(void)
+{
+	return wake_after > 0 && --wake_after == 0;
+}
+
+static void sleep_cable_tests(void)
+{
+	struct fake f;
+	struct nc_controller c;
+	int n;
+
+	setup(&f, &c, 12000);
+	CHECK(!step(&f, &c, 0));
+	f.pd_mv = 0;
+	f.regs[0x20] = 0;
+	f.sample.current_ma = -800;
+	CHECK(!nc_step(&c, true));
+	CHECK(nc_sleep_input_idle(&c) == 1);
+	f.now += 600000;
+	f.pd_mv = 5000;
+	f.regs[0x20] = 0x8000;
+	f.sample.current_ma = 800;
+	f.accept_pdo = true;
+	CHECK(nc_sleep_attach(&c, false, pending_wake) == -EBUSY);
+	CHECK(f.selects == 0 && !c.target);
+	wake_after = 1;
+	CHECK(nc_sleep_attach(&c, true, pending_wake) == -EINTR);
+	CHECK(!c.fault && !c.target);
+	CHECK(!nc_sleep_attach(&c, true, pending_wake));
+	CHECK(c.sleeping && c.target == 3776 && c.pd.mv == 12000 && f.selects == 1);
+	for (n = 0; n < 3; n++) {
+		f.now += NC_SLEEP_INTERVAL_MS;
+		CHECK(!nc_sleep_poll(&c));
+	}
+	f.no_pd = true;
+	f.regs[0x20] = 0;
+	f.sample.current_ma = -800;
+	f.now += NC_SLEEP_INTERVAL_MS;
+	CHECK(nc_sleep_poll(&c) == -EAGAIN);
+	CHECK(!c.sleeping && !c.adopted && !c.fault && !c.target);
+	/* This pack restores the offline DPM after the unplug observation. */
+	f.regs[0x22] = f.regs[0x3f] = 0x4100;
+	CHECK(nc_sleep_input_idle(&c) == 1);
+	CHECK(c.input_raw == 0x4100 && !c.target);
+	f.no_pd = false;
+	f.pd_mv = 5000;
+	f.regs[0x20] = 0x8000;
+	f.sample.current_ma = 800;
+	f.accept_pdo = false;
+	CHECK(nc_sleep_attach(&c, true, pending_wake) == -ETIMEDOUT);
+	CHECK(c.fault == -ETIMEDOUT && !c.target && f.selects == 2);
+	CHECK(nc_sleep_attach(&c, true, pending_wake) < 0 && f.selects == 2);
+
+	setup(&f, &c, 12000);
+	CHECK(!step(&f, &c, 0));
+	f.sw = 0;
+	CHECK(step(&f, &c, 5000) == -ENOLINK);
+	CHECK(!strcmp(c.link_failure.check, "input-path"));
+	CHECK(c.link_failure.ac_present == 1 && c.link_failure.switches == 0);
+}
 static void sleep_tests(void)
 {
 	struct fake f;
@@ -393,5 +481,5 @@ int policy_call(void *p,const long long *v,int limit,int *state,int *voltage)
 	*state=st;return result;
 }
 #ifndef NC_SHARED_TEST
-int main(void) { run_tests(); sleep_tests(); profile_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
+int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
 #endif

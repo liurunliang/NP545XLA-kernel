@@ -33,6 +33,12 @@ p=Path(sys.argv[1]);s=p.read_text();start=s.rindex('function bt_enable_prepare {
 s=s[:start]+s[start:].replace('sleepcharge',sys.argv[2]);p.write_text(s)
 PYCODE
 fi
+if [[ $prefix == sleepattach ]]; then
+    cat >> "$out/menu" <<'GRUB'
+function sleepusb_prepare { bt_enable_prepare; }
+function sleepusb_boot { rtc_probe_boot "$@"; }
+GRUB
+fi
 bash "$here/build-daily-efi.sh" --config-ext4-once "$out/menu" "$out/probe.EFI"
 truncate -s 64M "$out/test.img"
 mkfs.vfat -F 16 "$out/test.img"
@@ -42,3 +48,8 @@ mcopy -i "$out/test.img" "$dt" ::/boot/daily-media-2661562ea2c05e2548a1cbb74cf0c
 grub-editenv "$out/once.env" create
 grub-editenv "$out/once.env" set "np545_${prefix}_once=1"
 mcopy -i "$out/test.img" "$out/once.env" "::/boot/np545-${prefix}.env"
+if [[ $prefix == sleepattach ]]; then
+    grub-editenv "$out/fallback.env" create
+    grub-editenv "$out/fallback.env" set np545_sleepusb_once=0
+    mcopy -i "$out/test.img" "$out/fallback.env" ::/boot/np545-sleepusb.env
+fi

@@ -46,6 +46,12 @@ struct nc_pd {
 	int mv, ma, index, wanted_mv, wanted_index;
 	bool detached, ready;
 };
+struct nc_link_failure {
+	const char *check;
+	u64 stamp_ms;
+	u32 pd_state;
+	int expected_mv, observed_mv, ac_present, switches, battery_ma;
+};
 struct nc_ops {
 	int (*bq_read)(void *, u8); /* negative errno or a 16-bit value */
 	int (*bq_write)(void *, u8, u16);
@@ -62,6 +68,7 @@ struct nc_controller {
 	struct nc_policy policy;
 	struct nc_sample sample;
 	struct nc_pd pd;
+	struct nc_link_failure link_failure;
 	enum nc_state state;
 	int limit, target, voltage, input_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
@@ -82,7 +89,10 @@ int nc_stop(struct nc_controller *c);
 /* Called with the same controller lock, only while all I2C buses are available.
  * The PM coordinator must schedule a wake within NC_SLEEP_INTERVAL_MS.
  */
+int nc_sleep_input_idle(struct nc_controller *c);
+int nc_sleep_attach(struct nc_controller *c, bool rtc_armed, bool (*wake_pending)(void));
 int nc_sleep_prepare(struct nc_controller *c);
+int nc_sleep_poll(struct nc_controller *c);
 int nc_sleep_service(struct nc_controller *c, bool detached);
 int nc_sleep_finish(struct nc_controller *c, bool detached);
 int nc_suspend(struct nc_controller *c);

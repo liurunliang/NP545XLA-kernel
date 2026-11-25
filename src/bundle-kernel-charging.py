@@ -33,7 +33,7 @@ def seal(directory):
         for f in sorted(directory.rglob('*')) if f.is_file() and f != manifest))
 
 
-def pair_boot(original, out, entry, metadata, arm_tool):
+def pair_boot(original, out, entry, metadata, arm_tool, sleep_checks):
     # Keep the reviewed EFI, kernel, flags, RTC and loader from the original boot bundle.
     target = out/'usb-boot'
     manifest = {}
@@ -49,7 +49,7 @@ def pair_boot(original, out, entry, metadata, arm_tool):
         dest = target/name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original/name, dest)
-    assert 'metadata.json' in manifest and metadata['marker'] == 'np545.sleepusb=1'
+    assert 'metadata.json' in manifest and metadata['marker'] in ('np545.sleepusb=1', 'np545.sleepattach=1')
     sources = {dst.lstrip('/'):src for src,dst in metadata['runtime_files'].items()}
     for upgraded, dst in entry['files'].items():
         name = sources[dst]
@@ -57,6 +57,7 @@ def pair_boot(original, out, entry, metadata, arm_tool):
         shutil.copy2(out/upgraded, target/name)
     assert 'install-sleep-charging-boot.py' in manifest
     shutil.copy2(arm_tool, target/'install-sleep-charging-boot.py')
+    (target/'OFFLINE.json').write_text(json.dumps(sleep_checks, indent=2)+'\n')
     seal(target)
 
 
@@ -66,8 +67,10 @@ def main():
         p.add_argument('--'+n,type=Path,required=True)
     for n in ('sleep-boot','sleep-modules','qemu-sleep-validation'):
         p.add_argument('--'+n,type=Path)
+    p.add_argument('--qemu-menu', type=Path, help='Three-entry GRUB acceptance for the input-wake candidate')
+    p.add_argument('--fallback-boot', type=Path, help='Verified 7.0.0-5 USB retention boot bundle to preserve')
     a=p.parse_args();src=Path(__file__).resolve().parent;repo=src.parent
-    subprocess.run(['git','diff','--quiet','HEAD','--','src','docs/kernel-charging-test.md'],cwd=repo,check=True)
+    subprocess.run(['git','diff','--quiet','HEAD','--','src','patches','docs/kernel-charging-test.md'],cwd=repo,check=True)
     sleep_args=(a.sleep_boot,a.sleep_modules,a.qemu_sleep_validation)
     if any(sleep_args) and not all(sleep_args):
         p.error('--sleep-boot, --sleep-modules and --qemu-sleep-validation must be supplied together')
@@ -79,6 +82,8 @@ def main():
                            qemu_sleep_base=a.qemu_sleep_validation/'qa-base')
         for i in range(1,8):
             directories[f'qemu_sleep_case{i}']=a.qemu_sleep_validation/f'qa-{i}'
+    if a.qemu_menu:
+        directories['qemu_sleep_menu'] = a.qemu_menu
     results={name:json.loads((folder/'result.json').read_text()) for name,folder in directories.items()}
     assert all(r.get('passed') is True for r in results.values())
     assert results['qemu_pm']['pm_tested'] is True
@@ -135,8 +140,37 @@ def main():
             preserved_files={dst_prefix+'rtc-pm8xxx.ko':digest(rtc_path),dst_prefix+'load.py':digest(load_path)},
             files={str(rel_dir/f):dst_prefix+f for f in ('np545_battery.ko','np545_charger.ko','probe.py','runtime.json')},
         )}
+        entry = meta['sleep_maintenance'][image_id]
+        entry['marker'] = boot_meta['marker']
+        if entry['marker'] == 'np545.sleepattach=1':
+            if not a.fallback_boot:
+                p.error('input-wake bundle requires the verified USB retention fallback')
+            menu = results['qemu_sleep_menu']
+            assert menu['boot_metadata_sha256'] == digest(a.sleep_boot/'metadata.json')
+            assert [(b['selected'], b['saved_flag']) for b in menu['boots']] == [
+                ('Debian-sleep-input-attach','0'), ('Debian-latest-media','0'),
+                ('Debian-sleep-usb-retention','0')]
+            coordinator = results['qemu_sleep_coordinator']
+            assert coordinator['module_sha256'] == digest(a.sleep_modules/'np545_sleep_pm_test.ko')
+            assert {r['scenario']: r['cycles'] for r in coordinator['cases']}.items() >= {7:1, 8:0, 9:2}.items()
+            old = json.loads((a.fallback_boot/'metadata.json').read_text())
+            assert old['image'] == '95894527662b8efa68b4f3a2a641487fb463e0278a84dd0a53eb55fe01d26eb9'
+            assert old['marker'] == 'np545.sleepusb=1'
+            # Pin the fallback runtime to the already tested 7.0.0-5 release.
+            assert digest(a.fallback_boot/'SHA256SUMS') == 'f6facb25f8406aab9e467f2ef80b966c67b5bfa375330e6c01d1cd1f55183bd0'
+            sums = {name:sha for sha,name in (line.split('  ',1) for line in
+                    (a.fallback_boot/'SHA256SUMS').read_text().splitlines())}
+            preserved = {}
+            for name, target in old['runtime_files'].items():
+                if name.startswith('runtime/'):
+                    assert digest(a.fallback_boot/name) == sums[name]
+                    preserved[target.lstrip('/')] = sums[name]
+            meta['sleep_maintenance'][old['image']] = dict(marker=old['marker'],
+                kernel_notes_sha256=old['kernel_notes_sha256'], files={}, preserved_files=preserved)
+            notes_set.add(old['kernel_notes_sha256'])
         pair_boot(a.sleep_boot, out, meta['sleep_maintenance'][image_id], boot_meta,
-                  src/'install-sleep-charging-boot.py')
+                  src/'install-sleep-charging-boot.py',
+                  {name:r for name,r in results.items() if name.startswith('qemu_sleep_')})
         notes_set.add(sleep_notes)
     shutil.copy2(deb,out/deb.name)
     for source,name in ((src/'install-kernel-charging.py','install.py'),
@@ -154,7 +188,7 @@ def main():
         for f in folder.iterdir():
             if f.suffix in ('.json','.jsonl','.log','.txt'):shutil.copy2(f,dest/f.name)
     subprocess.run(['git','archive','--format=tar.gz','-o',str((out/'source.tar.gz').resolve()),
-                    meta['source_commit'],'src'],cwd=repo,check=True)
+                    meta['source_commit'],'src','patches'],cwd=repo,check=True)
     seal(out)
     archive=out.with_name(out.name+'.tar.gz')
     with tarfile.open(archive,'w:gz') as tar:tar.add(out,arcname=out.name)

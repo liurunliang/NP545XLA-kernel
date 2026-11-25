@@ -72,6 +72,13 @@ class HookTests(unittest.TestCase):
             self.assertTrue(self.driver.is_symlink())
             self.assertIsNone(wifi.load_state(self.host))
 
+    def test_input_wake_entry_restores_wifi(self):
+        self.put('/proc/cmdline', b'quiet np545.sleepattach=1')
+        wifi.pre(self.host)
+        self.assertFalse(self.driver.is_symlink())
+        wifi.post(self.host)
+        self.assertTrue(self.driver.is_symlink())
+
     def test_no_previous_binding(self):
         self.driver.unlink()
         wifi.pre(self.host)

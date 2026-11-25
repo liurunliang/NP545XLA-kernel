@@ -2,6 +2,8 @@
 /* QEMU-only exercise of the production s2idle coordinator and RTC core. */
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
+#include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
@@ -10,6 +12,7 @@
 static unsigned int scenario;
 module_param(scenario, uint, 0444);
 static unsigned int begins, cycles, suspends, early, resumes, ends, declined, errors;
+static unsigned int attachments;
 module_param(begins, uint, 0444);
 module_param(cycles, uint, 0444);
 module_param(suspends, uint, 0444);
@@ -22,6 +25,49 @@ static struct platform_device *board;
 static struct rtc_device *rtc;
 static bool registered;
 
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+/* PL031 supplies a real externally delivered IRQ in QEMU. Its one-shot
+ * stands in for a cable edge; there is no coordinator alarm in this mode.
+ */
+static unsigned int watches;
+module_param(attachments, uint, 0444);
+
+static int watch_input(void *data)
+{
+	struct rtc_time now;
+	struct rtc_wkalrm cable = { .enabled = 1 };
+
+	if (watches) {
+		if (scenario != 9 || watches != 1)
+			return 0;
+		/* The simulated second cable edge is an independent one-shot
+		 * outside the coordinator, after its maintenance timer expired.
+		 */
+		if (rtc_read_time(rtc, &now))
+			return -EIO;
+		rtc_time64_to_tm(rtc_tm_to_time64(&now) + 2, &cable.time);
+		if (rtc_set_alarm(rtc, &cable))
+			return -EIO;
+	}
+	watches++;
+	return 1;
+}
+
+static void unwatch_input(void *data)
+{
+	synchronize_irq(of_irq_get(rtc->dev.parent->of_node, 0));
+	flush_work(&rtc->irqwork);
+}
+
+static bool attached(void *data, bool armed)
+{
+	attachments++;
+	if (!armed || early != attachments + cycles || resumes)
+		errors++;
+	return armed;
+}
+#endif
+
 static bool begin(void *data)
 {
 	begins++;
@@ -32,14 +78,14 @@ static bool begin(void *data)
 static bool again(void *data)
 {
 	cycles++;
-	if (suspends != 1 || resumes || early != cycles)
+	if (suspends != 1 || resumes || early != cycles + attachments)
 		errors++;
 	pr_info("NS_PM_CYCLE %u scenario=%u\n", cycles, scenario);
 	if (scenario == 3)
 		pm_system_wakeup();
 	if (scenario == 4)
 		pm_wakeup_event(&board->dev, 0);
-	return cycles < 3;
+	return scenario != 7 && scenario != 9 && cycles < 3;
 }
 static int end(void *data, bool resuming)
 {
@@ -65,7 +111,7 @@ static int test_early(struct device *dev)
 	if (early == 1) {
 		if (scenario == 1)
 			pm_system_wakeup();
-		if (scenario == 2)
+		if (scenario == 2 || scenario == 8)
 			pm_wakeup_event(dev, 0);
 		if (scenario == 5)
 			pm_stay_awake(dev);
@@ -100,7 +146,7 @@ static int __init start(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 6)
+	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 9)
 		return -ENODEV;
 	rtc = rtc_class_open("rtc0");
 	if (!rtc)
@@ -113,6 +159,15 @@ static int __init start(void)
 		ret = PTR_ERR(board);
 		goto unregister;
 	}
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	if (scenario >= 7) {
+		ops.input_dev = rtc->dev.parent;
+		ops.input_irq = of_irq_get(rtc->dev.parent->of_node, 0);
+		ops.watch_input = watch_input;
+		ops.unwatch_input = unwatch_input;
+		ops.attached = attached;
+	}
+#endif
 	ret = s2idle_register_maintenance(&ops);
 	if (ret) {
 		platform_device_unregister(board);
@@ -130,6 +185,10 @@ static void __exit stop(void)
 {
 	if (registered)
 		s2idle_unregister_maintenance(&ops);
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	if (scenario == 9)
+		rtc_alarm_irq_enable(rtc, 0);
+#endif
 	platform_device_unregister(board);
 	platform_driver_unregister(&driver);
 	rtc_class_close(rtc);

@@ -1,0 +1,115 @@
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -612,7 +612,18 @@
+  * Registration/unregistration serialize with system sleep; unregister before
+  * freeing any callback state. begin() must stop its hardware if it declines.
+  */
++#define S2IDLE_MAINTENANCE_INPUT_WAKE 1
+ struct s2idle_maintenance_ops {
++	/* Optional offline mode. watch_input returns 1 only with wake armed.
++	 * unwatch_input drains the handler and pairs every successful watch.
++	 * attached runs after IRQ attribution, with buses restored. Returning
++	 * true transfers charging to the previously armed RTC.
++	 */
++	struct device *input_dev;
++	int input_irq;
++	int (*watch_input)(void *data);
++	void (*unwatch_input)(void *data);
++	bool (*attached)(void *data, bool rtc_armed);
+ 	bool (*begin)(void *data);
+ 	bool (*again)(void *data);
+ 	int (*end)(void *data, bool resuming);
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -66,6 +66,8 @@
+ static struct pm_maintenance_wakeup maintenance_wakeup;
+ static atomic_t maintenance_fired;
+ static int maintenance_irq;
++static bool watching_input, parked_input;
++static struct pm_maintenance_wakeup input_wakeup;
+ 
+ static void maintenance_alarm(struct rtc_device *rtc)
+ {
+@@ -109,8 +111,25 @@
+ 	return true;
+ }
+ 
++static int maintenance_watch_input(void)
++{
++	int ret;
++
++	if (!maintenance_ops->watch_input ||
++	    !pm_maintenance_checkpoint(&input_wakeup, maintenance_ops->input_dev,
++				       maintenance_ops->input_irq))
++		return 0;
++	ret = maintenance_ops->watch_input(maintenance_ops->data);
++	watching_input = ret > 0;
++	return ret;
++}
++
+ static int maintenance_begin(void)
+ {
++	int ret = maintenance_watch_input();
++
++	if (ret)
++		return ret;
+ 	if (maintenance_arm() && maintenance_ops->begin(maintenance_ops->data))
+ 		return true;
+ 	maintenance_cancel();
+@@ -120,6 +139,27 @@
+ 
+ static bool maintenance_again(void)
+ {
++	bool armed;
++
++	if (parked_input)
++		return false;
++	if (watching_input) {
++		maintenance_ops->unwatch_input(maintenance_ops->data);
++		watching_input = false;
++		if (!pm_maintenance_consume(&input_wakeup))
++			return false;
++		armed = maintenance_arm();
++		if (maintenance_ops->attached(maintenance_ops->data, armed) && armed)
++			return true;
++		maintenance_cancel();
++		if (pm_wakeup_pending())
++			return false;
++		/* After a diagnostic wake or failed negotiation, leave the RTC
++		 * idle. User wake sources still take the normal resume path.
++		 */
++		parked_input = true;
++		return true;
++	}
+ 	/* Drain the real RTC handler and its core work before inspecting counts.
+ 	 * No unrelated wake source or already queued RTC client is consumed.
+ 	 */
+@@ -129,12 +169,17 @@
+ 	    !pm_maintenance_consume(&maintenance_wakeup))
+ 		return false;
+ 	if (!maintenance_ops->again(maintenance_ops->data))
+-		return false;
++		return maintenance_watch_input() > 0;
+ 	return maintenance_arm();
+ }
+ 
+ static void maintenance_end(void)
+ {
++	if (watching_input) {
++		maintenance_ops->unwatch_input(maintenance_ops->data);
++		watching_input = false;
++	}
++	parked_input = false;
+ 	maintenance_cancel();
+ 	maintenance_ops->end(maintenance_ops->data, true);
+ }
+@@ -148,6 +193,9 @@
+ 	if (!ops || !ops->begin || !ops->again || !ops->end || !ops->rtc_name ||
+ 	    ops->period_seconds < 2 || ops->period_seconds > 30)
+ 		return -EINVAL;
++	if (ops->watch_input && (!ops->unwatch_input || !ops->attached ||
++				 !ops->input_dev || ops->input_irq <= 0))
++		return -EINVAL;
+ 	flags = lock_system_sleep();
+ 	if (maintenance_ops) {
+ 		ret = -EBUSY;

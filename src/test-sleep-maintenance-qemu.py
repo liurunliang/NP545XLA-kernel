@@ -26,7 +26,7 @@ set -e
 r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
 echo s2idle > /sys/power/mem_sleep
-for scenario in 0 1 2 3 4 5 6; do
+for scenario in 0 1 2 3 4 5 6 @INPUT@; do
     insmod /test.ko scenario="$scenario"
     p=/sys/module/np545_sleep_pm_test/parameters
     # Cover ordinary systemd-style direct state writes and pre-saved counts.
@@ -34,9 +34,21 @@ for scenario in 0 1 2 3 4 5 6; do
         count=$(cat /sys/power/wakeup_count)
         echo "$count" > /sys/power/wakeup_count
     fi
+    if [ "$scenario" -ge 7 ]; then
+        # The external PL031 interrupt stands in for the physical cable edge.
+        echo +3 > "$r/wakealarm"
+    fi
     echo "NS_PM_ENTER scenario=$scenario"
     echo mem > /sys/power/state
-    [ "$(cat "$p/begins")" = 1 ] || fail "begin scenario=$scenario"
+    if [ "$scenario" -lt 7 ]; then
+        [ "$(cat "$p/begins")" = 1 ] || fail "begin scenario=$scenario"
+    else
+        [ "$(cat "$p/begins")" = 0 ] || fail idle_started_rtc
+        expected=0
+        [ "$scenario" != 7 ] || expected=1
+        [ "$scenario" != 9 ] || expected=2
+        [ "$(cat "$p/attachments")" = "$expected" ] || fail input_attribution
+    fi
     [ "$(cat "$p/suspends")" = 1 ] || fail normal_suspend_repeated
     [ "$(cat "$p/resumes")" = 1 ] || fail normal_resume_repeated
     [ "$(cat "$p/ends")" = 1 ] || fail incomplete_end
@@ -45,6 +57,8 @@ for scenario in 0 1 2 3 4 5 6; do
     case "$scenario" in
         0) want=3; early=3;;
         3|4) want=1; early=1;;
+        7) want=1; early=2;;
+        9) want=2; early=4;;
         *) want=0; early=1;;
     esac
     [ "$(cat "$p/cycles")" = "$want" ] || fail "cycles scenario=$scenario got=$(cat "$p/cycles")"
@@ -65,8 +79,9 @@ def main():
     for name in ('image', 'module', 'busybox', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--qemu', default='qemu-system-aarch64')
+    p.add_argument('--input-wake', action='store_true')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=False)
-    cpio.INIT = INIT
+    cpio.INIT = INIT.replace('@INPUT@', '7 8 9' if a.input_wake else '')
     ramdisk = a.output.resolve()/'test.cpio'
     ramdisk.write_bytes(cpio.archive({'bin/busybox': a.busybox, 'test.ko': a.module}))
     serial = a.output.resolve()/'serial.log'
@@ -86,9 +101,12 @@ def main():
         assert run.returncode == 0 and 'NS_PM_PASS' in trace, trace[-7000:]
         assert not any(x in trace for x in ('NS_PM_FAIL', 'BUG:', 'WARNING:', 'Oops:')), trace[-7000:]
         results = re.findall(r'NS_PM_OK scenario=(\d+) cycles=(\d+)', trace)
-        assert results == [('0','3'), ('1','0'), ('2','0'), ('3','1'), ('4','1'), ('5','0'), ('6','0')], results
-        assert trace.count('PM: suspend entry (s2idle)') == 7
-        assert trace.count('PM: suspend exit') == 7
+        expected = [('0','3'), ('1','0'), ('2','0'), ('3','1'), ('4','1'), ('5','0'), ('6','0')]
+        if a.input_wake:
+            expected.extend([('7','1'), ('8','0'), ('9','2')])
+        assert results == expected, results
+        assert trace.count('PM: suspend entry (s2idle)') == len(expected)
+        assert trace.count('PM: suspend exit') == len(expected)
         result.update(passed=True, cases=[dict(scenario=int(s), cycles=int(c)) for s,c in results],
                       normal_device_resume_once_per_session=True, alarm_cleared=True)
     finally:

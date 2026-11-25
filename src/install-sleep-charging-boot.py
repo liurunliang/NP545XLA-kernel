@@ -45,6 +45,8 @@ def main():
     dropin='96-sleep-checkpoints.conf' if checkpoint else '95-sleep-maintenance.conf'
     usb_retention=meta.get('marker')=='np545.sleepusb=1'
     if usb_retention: dropin='97-sleep-usb-retention.conf'
+    attach = meta.get('marker') == 'np545.sleepattach=1'
+    if attach: dropin='99-sleep-input-attach.conf'
     pcie_retention=meta.get('marker')=='np545.sleeppcie=1'
     if pcie_retention: dropin='98-sleep-pcie-retention.conf'
     for source,target in runtime.items():
@@ -58,13 +60,17 @@ def main():
         assert digest(b/path)==sha,name
     wifi_package=meta.get('wifi_sleep_package')
     if wifi_package:
-        assert usb_retention and wifi_package=='np545xla-usb-retention-wifi-sleep_1.0-1_all.deb'
+        assert (usb_retention or attach) and wifi_package in {
+            'np545xla-usb-retention-wifi-sleep_1.0-1_all.deb',
+            'np545xla-usb-retention-wifi-sleep_1.0-2_all.deb'}
+        if attach:
+            assert wifi_package.endswith('_1.0-2_all.deb')
         assert command('dpkg-deb','-f',str(b/wifi_package),'Package')=='np545xla-usb-retention-wifi-sleep'
         assert digest(b/wifi_package)+'  '+wifi_package in (b/'SHA256SUMS').read_text().splitlines()
     assert command('uname','-r')=='7.0.0'
     assert Path('/sys/class/dmi/id/product_name').read_text().strip()=='Galaxy Book Go 5G'
     allowed_notes={meta['before_kernel_notes_sha256']}
-    if (checkpoint or usb_retention or pcie_retention) and a.action=='arm':
+    if (checkpoint or usb_retention or pcie_retention or attach) and a.action=='arm':
         allowed_notes.add(meta['kernel_notes_sha256'])
     assert digest(Path('/sys/kernel/notes')) in allowed_notes
     assert command('findmnt','-no','UUID','/')=='aeb13805-ba45-4385-8a98-067b839ca579'

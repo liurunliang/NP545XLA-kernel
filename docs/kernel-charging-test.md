@@ -1,10 +1,8 @@
 # NP545XLA 内核充电测试手顺
 
-本轮验证 `7.0.0-5` 的老化降额、温区电压和单体保护，同时复测内核接管、拔插、满电再充及
-普通 Latest 与 `sleep-usb-retention` 两个入口的模块更新。
-本包不改变系统的睡眠开关或启动项配置；普通 Latest 进入睡眠仍停充并在唤醒后重新核验，
-而启用了 `np545.sleepusb=1` 的睡眠维护入口会在 RTC 维护周期内使用同一套新快充策略。
-首轮测试先保持开盖和桌面清醒，使用 Wi-Fi。
+本轮验证 `7.0.0-6` 在电池供电合盖后识别充电器，并在桌面冻结期间完成 PD 协商。
+一次性入口为 `sleep-input-attach`，启动标记为 `np545.sleepattach=1`。原 USB retention
+入口继续使用已验证的 `7.0.0-5` 模块。现场测试使用同一条 12 V 充电线、同一端口和 USB 根盘。
 
 ## 安装
 
@@ -19,7 +17,7 @@
    sudo python3 install.py install --bundle "$PWD"
    ```
 
-3. 安装器先在同一文件系统暂存睡眠运行目录，停止充电写入者并读回目标电流为零，再安装 deb，原子交换整个运行目录。USB 入口须同时匹配内核、启动标记和 `97-sleep-usb-retention.conf`。启动服务后核对实际加载模块的 build ID。中途失败可用同一交付包重跑安装命令，日志位于 `/var/lib/np545-kernel-charge/<时间>/`。
+3. 安装器先在同一文件系统暂存睡眠运行目录，停止充电写入者并读回目标电流为零，再安装 deb，原子交换整个运行目录。两个 USB 入口分别核验运行内核、启动标记和对应的加载配置。原入口使用 `97-sleep-usb-retention.conf`，候选使用 `99-sleep-input-attach.conf`。启动服务后核对实际加载模块的 build ID。中途失败可用同一交付包重跑安装命令，日志位于 `/var/lib/np545-kernel-charge/<时间>/`。
 4. 读取标准状态：
 
    ```sh
@@ -83,15 +81,30 @@
    限充值和实际电流。普通 Latest 的睡眠行为与下述 USB 维护入口分别验收。
 
 遇到 `fault-latched` 时先保存 `status` 和内核日志，不用反复重启服务。
+若错误为 `ENOLINK`，同时保存 `/sys/devices/platform/np545-charger/link_failure`。
+其中记录首次检查失败的位置和当时的输入读数，便于与电表及插线时刻对照。
 输入读数为错误或缺失表示尚未确认，不能据此声称正在充电。
 `record` 输出样本和统计，不会自动将其标记为真机验收通过。
 
 ## 12 V 合盖复测
 
-使用本交付包内配套的 `usb-boot` 目录。已安装 USB 单次入口、需要从 Latest 切入时，在交付包根目录执行下列命令。它核对原 EFI、Image 以及升级后的四个运行文件，单次标志于下一次启动时消费。
+首次安装候选启动入口时，在原 USB retention 内核运行配套的
+`usb-boot/install-sleep-charging-boot.py check` 和 `install`，两条命令均带
+`--bundle "$PWD/usb-boot"`。已经安装该入口的测试机先按上节完成模块升级，再执行：
 
 ```sh
 sudo python3 usb-boot/install-sleep-charging-boot.py arm --bundle "$PWD/usb-boot"
 ```
 
-进入 USB 入口后，核对 `/proc/cmdline` 含 `np545.sleepusb=1`。常温、中低电量下先开盖记录 10 分钟，保存 PD 输入、目标与电池实测电流、温度和容量。保持 12 V 与 U 盘连接，合盖至少两个 30 秒维护周期，开盖后核对本次启动的逐轮充电日志、同一 boot ID、RTC 计数、USB 根盘及 Wi-Fi 恢复。短程通过后再记录过夜充满和满电等待。
+正常重启。核对启动标记、内核 notes、三个已加载模块的 build ID 及 USB 根盘身份。
+在常温且允许再充时，开盖拔线并确认 `waiting-input`、外部电源离线和电池放电。
+合盖至少 45 秒再插回充电线。保持盖子关闭，记录外部电表何时从 5 V 升到 12 V；
+至少留出三个 30 秒维护周期。每次物理操作分别计时。开盖后在同一 boot ID 下核对
+GPIO101、RTC、PD 合约、充电目标、电池实际电流以及系统睡眠和 Wi-Fi 日志。
+
+继续分别验证合盖拔线再插、插线同时开盖或按电源键、已接电合盖直到满电停充。
+合盖拔线后，确认 `waiting-input`、目标 0 mA、电池放电，再次出现 GPIO101
+等待日志。两次插线之间出现 `Restarting tasks` 或 Wi-Fi 恢复就表示用户空间
+曾经解冻，即使第二次插线的电表为 12 V，该项仍需复测。
+满电时单独核对 PD 电压、满电等待状态以及电池实际 0 mA。正常回到桌面时，
+核对 USB 设备身份及 Wi-Fi 绑定。需要回退时可从 GRUB 选择普通 Latest 或原 USB retention。
