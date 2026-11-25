@@ -39,10 +39,33 @@ wait_value() {
     done
     fail "$1 wanted=$2 actual=$actual"
 }
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/input_current_limit" 2300000
 cat "$s/registers"
+echo precharge > "$s/scenario"
+wait_value "$p/constant_charge_current" 512000
+grep -q '^charging-precharge error=0 stop_error=0 target_mA=512$' "$c/control_state" || fail precharge_state
+echo cold > "$s/scenario"
+wait_value "$p/constant_charge_current" 512000
+grep -q '^charging-cold error=0 stop_error=0 target_mA=512$' "$c/control_state" || fail cold_state
+echo cool > "$s/scenario"
+wait_value "$p/constant_charge_current" 1216000
+grep -q '^charging-cool error=0 stop_error=0 target_mA=1216$' "$c/control_state" || fail cool_state
+echo warm > "$s/scenario"
+wait_value "$p/constant_charge_current" 1856000
+grep -q '^charging-warm error=0 stop_error=0 target_mA=1856$' "$c/control_state" || fail warm_state
+wait_value "$p/constant_charge_voltage" 8304000
+echo warm-high > "$s/scenario"
+wait_value "$p/constant_charge_current" 0
+grep -q '^cell-voltage-wait ' "$c/control_state" || fail cell_guard
+echo aged > "$s/scenario"
+wait_value "$p/constant_charge_voltage" 8568000
+wait_value "$p/constant_charge_current" 2880000
+echo normal > "$s/scenario"
+wait_value "$p/constant_charge_current" 3776000
+grep -q '^charging-normal error=0 stop_error=0 target_mA=3776$' "$c/control_state" || fail normal_state
+wait_value "$p/constant_charge_voltage" 8760000
 echo full > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 wait_value "$p/status" Full
@@ -50,13 +73,13 @@ sleep 3
 grep -q 'target=0.*option_writes=0' "$s/registers" || fail full_hold
 # Actual timer/qualification path, not a mocked policy function.
 echo 95 > "$s/scenario"
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 echo 80 > "$p/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 0
 wait_value "$p/charge_control_start_threshold" 75
 if echo 90 > "$p/charge_control_end_threshold"; then fail invalid_limit; fi
 echo 100 > "$p/charge_control_end_threshold"
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 # The real disconnected PD chip can stop ACKing I2C; sysfs must remain fresh.
@@ -76,25 +99,27 @@ grep -q '^waiting-input error=0' "$c/control_state" || fail unattached_source
 cat "$c/pd_observation"
 echo 5v12 > "$s/scenario"
 wait_value "$p/voltage_max" 12000000
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 echo 5v15 > "$s/scenario"
 wait_value "$p/voltage_max" 15000000
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 # Exercise actual device PM callbacks, but never enter QEMU platform sleep.
 echo devices > /sys/power/pm_test
 echo mem > /sys/power/state
 echo none > /sys/power/pm_test
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 3776000
 echo fault > "$s/scenario"
 sleep 2
 grep -q fault-latched "$c/control_state" || fail fault_latch
 grep -q 'target=0' "$s/registers" || fail fault_zero
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
+echo v8696 > "$s/scenario"
 echo 15 > "$s/scenario"
-wait_value "$p/constant_charge_current" 1024000
+wait_value "$p/constant_charge_current" 2880000
+wait_value "$p/constant_charge_voltage" 8696000
 # Real remove/reprobe must release GPIO, bus addresses, work and standard device.
 rmmod np545_charger
 [ ! -e "$p" ] || fail stale_supply
@@ -137,7 +162,7 @@ if [ "$case_id" = 2 ]; then
     [ "$(cat "$p/constant_charge_current")" = 0 ] || fail initial_full
     [ "$(cat "$p/voltage_max")" = 12000000 ] || fail initial_12v
 else
-    [ "$(cat "$p/constant_charge_current")" = 1024000 ] || fail initial_current
+    [ "$(cat "$p/constant_charge_current")" = 3776000 ] || fail initial_current
 fi
 r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
@@ -172,7 +197,7 @@ if [ "$case_id" = 3 ]; then
     [ "$(cat "$m/sleep_zero_writes")" = 1 ] || fail fault_stop_count
 else
     [ "$(cat "$m/sleep_zero_writes")" = 0 ] || fail intermediate_stop
-    [ "$(cat "$p/constant_charge_current")" = 1024000 ] || fail final_current
+    [ "$(cat "$p/constant_charge_current")" = 3776000 ] || fail final_current
 fi
 grep -q 'option_writes=0 selections=0' "$s/registers" || fail firmware_parameters_rewritten
 [ -z "$(cat "$r/wakealarm")" ] || fail leftover_alarm

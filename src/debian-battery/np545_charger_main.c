@@ -15,7 +15,9 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#ifdef NP545_S2IDLE_MAINTENANCE
 #include <linux/suspend.h>
+#endif
 #include <linux/workqueue.h>
 #include "np545_battery.h"
 
@@ -24,6 +26,7 @@ static unsigned int charge_limit = 100;
 module_param(charge_limit, uint, 0444);
 MODULE_PARM_DESC(charge_limit, "Initial charge limit (80 or 100 percent); runtime changes use power_supply");
 
+#ifdef NP545_S2IDLE_MAINTENANCE
 /* Diagnostic mode: finish the suspend after the first serviced RTC alarm.
  * Set only for a bounded hardware test; normal operation keeps servicing.
  */
@@ -43,6 +46,7 @@ static const struct kernel_param_ops cycle_limit_ops = {
 };
 module_param_cb(test_cycle_limit, &cycle_limit_ops, &test_cycle_limit, 0600);
 MODULE_PARM_DESC(test_cycle_limit, "RTC maintenance cycles before full resume (0=normal, 1 or 2=test)");
+#endif
 
 struct np545_charger {
 	struct device *dev;
@@ -53,10 +57,13 @@ struct np545_charger {
 	struct gpio_desc *gpio;
 	struct power_supply *battery, *supply;
 	struct nc_controller core;
-	bool suspended, removing, maintenance_registered, maintenance_resumed;
+	bool suspended, removing;
+#ifdef NP545_S2IDLE_MAINTENANCE
+	bool maintenance_registered, maintenance_resumed;
 	unsigned int test_cycles;
 	struct s2idle_maintenance_ops maintenance_ops;
 	unsigned int maintenance_cycles;
+#endif
 	int irq;
 	u64 irq_window;
 	unsigned int irq_count;
@@ -115,7 +122,7 @@ static int write_pd(void *context, const u8 *data, unsigned int len)
 static int read_sample(void *context, struct nc_sample *sample)
 {
 	struct np545_charger *c = context;
-	return np545_battery_snapshot(c->battery, sample);
+	return np545_battery_charge_snapshot_v2(c->battery, sample);
 }
 static int irq_level(void *context)
 {
@@ -326,6 +333,7 @@ static void stop_action(void *data)
 	if (ret)
 		dev_err(c->dev, "charge stop could not be verified: %d; watchdog remains enabled\n", ret);
 }
+#ifdef NP545_S2IDLE_MAINTENANCE
 static bool maintenance_begin(void *data)
 {
 	struct np545_charger *c = data;
@@ -360,10 +368,10 @@ static bool maintenance_again(void *data)
 		c->core.valid = false;
 	}
 	c->maintenance_cycles++;
-	dev_info(c->dev, "sleep maintenance %u: %s input=%d mV target=%d mA actual=%d mA temp=%d error=%d stop=%d\n",
+	dev_info(c->dev, "sleep maintenance %u: %s input=%d mV target=%d mA actual=%d mA temp=%d error=%d stop=%d voltage=%d mV\n",
 		 c->maintenance_cycles, nc_state_name(c->core.state), c->core.pd.mv,
 		 c->core.target, c->core.sample.current_ma, c->core.sample.temp,
-		 ret, c->core.stop_error);
+		 ret, c->core.stop_error, c->core.voltage);
 	repeat = !ret && (!c->test_cycles || c->maintenance_cycles < c->test_cycles);
 	mutex_unlock(&c->lock);
 	return repeat;
@@ -414,6 +422,7 @@ static void unregister_maintenance(void *data)
 		c->maintenance_registered = false;
 	}
 }
+#endif
 static int probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -466,6 +475,7 @@ static int probe(struct platform_device *pdev)
 	if (!ret) nc_step(&c->core, detached);
 	else { nc_stop(&c->core); c->core.fault = ret; c->core.state = NC_FAULT; }
 	mutex_unlock(&c->lock);
+#ifdef NP545_S2IDLE_MAINTENANCE
 	c->maintenance_ops = (struct s2idle_maintenance_ops) {
 		.begin = maintenance_begin, .again = maintenance_again, .end = maintenance_end,
 		.rtc_name = "rtc0", .period_seconds = NC_SLEEP_INTERVAL_MS / 1000, .data = c,
@@ -479,6 +489,7 @@ static int probe(struct platform_device *pdev)
 	} else {
 		dev_info(dev, "RTC maintenance unavailable (%d); suspend stops charging\n", ret);
 	}
+#endif
 	queue_delayed_work(system_freezable_wq, &c->work, HZ);
 	return 0;
 }
@@ -486,7 +497,9 @@ static void remove_driver(struct platform_device *pdev)
 {
 	struct np545_charger *c = platform_get_drvdata(pdev);
 	/* Quiesce before devres unregisters the power_supply and frees the IRQ. */
+#ifdef NP545_S2IDLE_MAINTENANCE
 	unregister_maintenance(c);
+#endif
 	disable_irq(c->irq);
 	stop_action(c);
 }
@@ -498,6 +511,7 @@ static int suspend_driver(struct device *dev)
 	disable_irq(c->irq);
 	mutex_lock(&c->lock); c->suspended = true; mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
+#ifdef NP545_S2IDLE_MAINTENANCE
 	mutex_lock(&c->lock);
 	c->maintenance_resumed = false;
 	c->test_cycles = READ_ONCE(single_cycle_test) ? 1 : READ_ONCE(test_cycle_limit);
@@ -512,6 +526,9 @@ static int suspend_driver(struct device *dev)
 	if (c->test_cycles && !c->maintenance_registered && !ret)
 		ret = -ENODEV;
 	mutex_unlock(&c->lock);
+#else
+	mutex_lock(&c->lock); ret = nc_suspend(&c->core); mutex_unlock(&c->lock);
+#endif
 	if (ret) {
 		mutex_lock(&c->lock); c->suspended = false; mutex_unlock(&c->lock);
 		enable_irq(c->irq);
@@ -525,6 +542,7 @@ static int resume_driver(struct device *dev)
 	bool detached;
 	int ret;
 	mutex_lock(&c->lock);
+#ifdef NP545_S2IDLE_MAINTENANCE
 	if (!c->maintenance_resumed) {
 		ret = nc_stop(&c->core);
 		if (ret)
@@ -532,6 +550,9 @@ static int resume_driver(struct device *dev)
 		nc_resume(&c->core);
 	}
 	c->maintenance_resumed = false;
+#else
+	nc_resume(&c->core);
+#endif
 	ret = nc_ack(&c->core, &detached);
 	if (ret) { c->core.fault = ret; c->core.state = NC_FAULT; }
 	else if (detached) nc_step(&c->core, true);

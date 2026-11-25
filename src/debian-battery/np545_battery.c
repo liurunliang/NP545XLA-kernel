@@ -160,11 +160,11 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 /* Same read-only gauge owns SBS access; consumers receive a fresh, timed
  * snapshot instead of opening the I2C address or reading kernel sysfs files.
  */
-int np545_battery_snapshot(struct power_supply *psy, struct nc_sample *sample)
+int np545_battery_charge_snapshot_v2(struct power_supply *psy, struct nc_sample *sample)
 {
 	struct np545_battery *bat;
 	u64 began = ktime_to_ms(ktime_get_boottime());
-	int value;
+	int value, i;
 
 	if (!psy || psy->desc->get_property != get_property)
 		return -ENODEV;
@@ -184,10 +184,23 @@ int np545_battery_snapshot(struct power_supply *psy, struct nc_sample *sample)
 	if (value < 0)
 		return value;
 	sample->current_ma = (s16)value;
-	value = capacity(bat, SBS_REMAINING, false);
-	if (value < 0)
-		return value;
-	sample->charge_mah = value / 1000;
+	/* All three quantities must be read in mAh. Never switch gauge mode. */
+	value = word(bat, SBS_MODE);
+	if (value < 0 || (value & SBS_ENERGY_MODE))
+		return value < 0 ? value : -ENODATA;
+	READ_FIELD(charge_mah, SBS_REMAINING);
+	READ_FIELD(full_mah, SBS_FULL);
+	READ_FIELD(design_mah, SBS_DESIGN_CAPACITY);
+	value = word(bat, SBS_MODE);
+	if (value < 0 || (value & SBS_ENERGY_MODE))
+		return value < 0 ? value : -ENODATA;
+	/* EmuEC reads four SBS words. Never reuse an earlier cell reading. */
+	for (i = 0; i < ARRAY_SIZE(sample->cell_mv); i++) {
+		sample->cell_mv[i] = -ENODATA;
+		if ((sample->temp >= 50 && sample->temp < 120) ||
+		    (sample->temp > 330 && sample->temp <= 400))
+			sample->cell_mv[i] = word(bat, 0x3c + i);
+	}
 	READ_FIELD(request_ma, SBS_REQUEST_CURRENT);
 	READ_FIELD(request_mv, SBS_REQUEST_VOLTAGE);
 #undef READ_FIELD
@@ -195,7 +208,7 @@ int np545_battery_snapshot(struct power_supply *psy, struct nc_sample *sample)
 	sample->duration_ms = sample->stamp_ms - began;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(np545_battery_snapshot);
+EXPORT_SYMBOL_GPL(np545_battery_charge_snapshot_v2);
 
 static const struct power_supply_desc supply_desc = {
 	.name = "np545-battery",

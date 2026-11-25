@@ -12,12 +12,12 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 release=$(cat "$obj/include/config/kernel.release")
 [[ $release == 7.0.0 ]]
-version=$release-3
-for source in np545_battery.c np545_battery.h np545_charge_core.h np545_charge_core.c np545_charge_policy.c np545_charger_main.c; do
+version=$release-5
+for source in np545_battery.c np545_battery.h np545_charge_core.h np545_charge_core.c np545_charge_policy.c np545_charger_main.c np545_charge_sim.c; do
     cp "$here/debian-battery/$source" "$stage/"
 done
 cat > "$stage/Kbuild" <<'BUILD'
-obj-m := np545_battery.o np545_charger.o
+obj-m := np545_battery.o np545_charger.o np545_charge_sim.o
 np545_charger-y := np545_charger_main.o np545_charge_core.o np545_charge_policy.o
 BUILD
 make -C "$obj" M="$stage" ARCH=arm64 W=1 KCFLAGS=-Werror modules | tee "$out/build.log"
@@ -28,6 +28,7 @@ for module in np545_battery np545_charger; do
     install -Dm644 "$stage/$module.ko" "$pkg/usr/lib/modules/$release/extra/$module.ko"
     cp "$stage/$module.ko" "$out/"
 done
+cp "$stage/np545_charge_sim.ko" "$out/"
 install -Dm755 "$here/debian-battery/kernel_charge.py" "$pkg/usr/bin/np545xla-kernel-charge"
 install -Dm644 "$here/debian-battery/np545-kernel-charge.service" "$pkg/usr/lib/systemd/system/np545-kernel-charge.service"
 # Existing EFI command-line wants can remain. These contain no writer or sleep conflict.
@@ -88,10 +89,10 @@ dpkg-deb --root-owner-group --build "$pkg" "$out/np545xla-kernel-charge_${versio
 cp "$obj/.config" "$out/kernel.config"
 cp "$obj/Module.symvers" "$out/Module.symvers"
 python3 "$here/test-kernel-charging.py" --output "$out/core-tests"
-python3 - "$here" "$pkg" "$out" <<'PY'
+python3 - "$here" "$pkg" "$out" "$version" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
-src,pkg,out=map(Path,sys.argv[1:])
+src,pkg,out=map(Path,sys.argv[1:4])
 digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 files={str(f.relative_to(pkg)):digest(f) for f in pkg.rglob('*') if f.is_file() and 'DEBIAN' not in f.parts}
 old={
@@ -99,7 +100,7 @@ old={
 'etc/systemd/system/systemd-suspend.service.d/90-np545-daily-power.conf': (src/'debian-battery/np545-daily-suspend.conf').read_bytes(),
 'etc/systemd/system/np545-daily-resume.service': (src/'debian-battery/np545-daily-resume.service').read_bytes(),
 'usr/local/lib/np545xla/daily_suspend.py': (src/'debian-battery/daily_suspend.py').read_bytes()}
-meta=dict(kind='np545-kernel-charge-v1',version='7.0.0-3',kernel_release='7.0.0',
+meta=dict(kind='np545-kernel-charge-v1',version=sys.argv[4],kernel_release='7.0.0',
           kernel_config_sha256=digest(out/'kernel.config'),installed_files=files,
           retired_files={p:hashlib.sha256(data).hexdigest() for p,data in old.items()},
           physical_hardware_verified=False)

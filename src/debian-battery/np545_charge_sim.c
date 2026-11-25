@@ -25,23 +25,27 @@ static DEFINE_MUTEX(lock);
 static struct platform_device *pdev;
 static struct i2c_adapter pd_bus, bat_bus;
 static struct gpio_chip gpio;
-static int irq, mv = 15000, soc = 90, temp = 290, flags = 0x80;
+static int irq, mv = 15000, soc = 90, temp = 290, volts = 8400, flags = 0x80;
 static bool offer12 = true, low, fail_charge, pd_quiet, source_unattached;
+static int full_mah = 5263;
 static u16 regs[256];
 static unsigned int writes[256], selections, selected = 3;
 static void put(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
-static u32 fixed(int volts) { return (volts / 50) << 10 | 300; }
+static u32 fixed(int v_mv) { return (v_mv / 50) << 10 | 300; }
 static u32 state(void) { return mv ? 0x01000015 : source_unattached ? 0x02000000 : 0; }
 static int sbs(u8 reg)
 {
 	switch (reg) {
 	case 3: return 0;
 	case 8: return temp + 2731;
-	case 9: return 8400;
-	case 0xa: return (u16)(mv ? regs[0x14] ? 1024 : 0 : -800);
+	case 9: return volts;
+	case 0xa: return (u16)(mv ? regs[0x14] : -800);
 	case 0xd: return soc;
 	case 0xf: return 4500;
-	case 0x10: case 0x18: return 5500;
+	case 0x10: return full_mah;
+	case 0x18: return 5320;
+	case 0x3c: case 0x3d: return volts / 2;
+	case 0x3e: case 0x3f: return 0;
 	case 0x14: return 4256;
 	case 0x15: return 8860;
 	case 0x16: return flags;
@@ -144,6 +148,14 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "write-fail")) { fail_charge = true; }
 	else if (sysfs_streq(buf, "write-ok")) { fail_charge = false; }
 	else if (sysfs_streq(buf, "hot")) { temp = 401; }
+	else if (sysfs_streq(buf, "precharge")) { volts = 6100; temp = 290; }
+	else if (sysfs_streq(buf, "cold")) { volts = 8000; temp = 80; }
+	else if (sysfs_streq(buf, "cool")) { volts = 8400; temp = 140; }
+	else if (sysfs_streq(buf, "warm")) { volts = 8000; temp = 360; }
+	else if (sysfs_streq(buf, "warm-high")) { volts = 8200; temp = 360; }
+	else if (sysfs_streq(buf, "aged")) { full_mah = 4028; temp = 290; }
+	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; }
+	else if (sysfs_streq(buf, "v8696")) { regs[0x15] = 8696; notify = false; }
 	else ret = -EINVAL;
 	if (!ret && notify) low = true;
 	mutex_unlock(&lock);
@@ -184,7 +196,7 @@ static int sim_suspend(struct device *dev)
 static int sim_suspend_noirq(struct device *dev)
 {
 	if (sleep_case) {
-		if (sleep_case != 2 && READ_ONCE(regs[0x14]) != 1024)
+		if (sleep_case != 2 && READ_ONCE(regs[0x14]) != 3776)
 			sleep_target_errors++;
 		if (sleep_case == 2 && sleep_early < 2 && READ_ONCE(regs[0x14]))
 			sleep_target_errors++;

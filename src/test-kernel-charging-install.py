@@ -5,11 +5,14 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import runpy
 import tempfile
 import subprocess
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 SRC=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location('installer',SRC/'install-kernel-charging.py')
@@ -25,14 +28,14 @@ def write(path,data):
 
 def seal(bundle):
     (bundle/'SHA256SUMS').write_text(''.join(m.digest(f)+'  '+str(f.relative_to(bundle))+'\n'
-        for f in sorted(bundle.rglob('*')) if f.is_file() and f.name!='SHA256SUMS'))
+        for f in sorted(bundle.rglob('*')) if f.is_file() and f!=bundle/'SHA256SUMS'))
 
 
 class Mock(m.Installer):
     def __init__(self,root,bundle):
         super().__init__(root);self.bundle=bundle;self.calls=[];self.states={n:'inactive' for n in m.UNITS}
         self.states['np545-gpiocharge']='active';self.states['np545-power-supply']='active'
-        self.failure='';self.target=0;self.extra_removal=False
+        self.failure='';self.target=0;self.extra_removal=False;self.installed=False
         self.package=Path('usr/lib/modules/7.0.0/extra/np545_charger.ko')
 
     def command(self,args,check=True,timeout=40):
@@ -46,16 +49,22 @@ class Mock(m.Installer):
         elif args[:2]==['systemctl','start']:
             self.states[args[2].removesuffix('.service')]='active'
             (self.path('sys/module/np545_charger')).mkdir(parents=True,exist_ok=True)
+            write(self.path('sys/module/np545_charger/notes/.note.gnu.build-id'),
+                  b'wrong' if self.failure=='loaded-note' else b'sleep-note')
         elif args[:2]==['modprobe','-r']:
             if self.failure=='unload':raise RuntimeError('module busy')
-            self.path('sys/module/'+args[2]).rmdir()
+            shutil.rmtree(self.path('sys/module/'+args[2]))
         elif args[0]=='dpkg-deb':out='Package: np545xla-kernel-charge\nVersion: 7.0.0-1\nArchitecture: arm64'
         elif args[:2]==['apt-get','--simulate']:
             out='Inst np545xla-kernel-charge (7.0.0-1 local-deb [arm64])\nRemv np545xla-gpiocharge\n'+('Remv openssh-server\n' if self.extra_removal else '')
+            if self.installed:out='0 upgraded, 0 newly installed, 0 to remove.'
+        elif args[0]=='dpkg-query':
+            out='install ok installed|7.0.0-1|arm64'
         elif args[:2]==['dpkg','--auto-deconfigure']:
             assert not self.path('sys/module/np545_battery').exists()
             assert self.states['np545-gpiocharge']=='inactive'
             if self.failure=='package':raise RuntimeError('dpkg interrupted')
+            self.installed=True
             write(self.path(self.package),'module-data' if self.failure!='hash' else 'corrupt')
             if self.failure=='mask':write(self.path('etc/systemd/system/sleep.target'),'changed')
         elif args[:2]==['np545xla-kernel-charge','status']:
@@ -74,6 +83,8 @@ class Tests(unittest.TestCase):
         self.root=Path(self.temp.name)/'root';self.bundle=Path(self.temp.name)/'bundle'
         write(self.root/'sys/firmware/devicetree/base/compatible',b'samsung,np545xla\0')
         write(self.root/'sys/kernel/notes','kernel-id')
+        write(self.root/'proc/cmdline','np545.daily=1')
+        (self.root/'run').mkdir()
         for n in ('np545_battery','np545_power_supply'):(self.root/'sys/module'/n).mkdir(parents=True)
         old='etc/systemd/system/np545-gpiocharge.service.d/90-np545-daily-trial.conf'
         write(self.root/old,'reviewed-old-override')
@@ -133,7 +144,7 @@ class Tests(unittest.TestCase):
         seal(self.bundle)
         code = "import importlib.util; from pathlib import Path; " + \
             f"s=importlib.util.spec_from_file_location('installer',{str(SRC/'install-kernel-charging.py')!r}); " + \
-            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m); " + \
+            "m=importlib.util.module_from_spec(s);__import__('sys').dont_write_bytecode=True;s.loader.exec_module(m); " + \
             f"m.Installer().zero(Path({str(self.bundle)!r}));m.verify(Path({str(self.bundle)!r}))"
         subprocess.run([sys.executable,'-E','-c',code],check=True,capture_output=True)
         self.assertFalse((self.bundle/'__pycache__').exists())
@@ -146,6 +157,178 @@ class Tests(unittest.TestCase):
         write(self.bundle/'OFFLINE.json',json.dumps(dict(passed=True,passed_checks=['core_arm64'])))
         seal(self.bundle)
         with self.assertRaises(ValueError):m.verify(self.bundle)
+
+    def sleep_fixture(self):
+        img='9'*64;sleep_notes=hashlib.sha256(b'sleep-kernel').hexdigest()
+        dropin=self.root/'etc/systemd/system/np545-kernel-charge.service.d/97-sleep-usb-retention.conf'
+        legacy_dropin=self.root/'etc/systemd/system/np545-kernel-charge.service.d/95-sleep-maintenance.conf'
+        write(dropin,f'[Service]\nExecStartPre=/usr/bin/python3 /usr/lib/np545xla-sleep-maintenance/{img}/load.py\n')
+        write(legacy_dropin,m.loader_config(sorted(m.DROPINS[legacy_dropin.name])[-1]))
+        dst_prefix=f'usr/lib/np545xla-sleep-maintenance/{img}/'
+        write(self.root/(dst_prefix+'rtc-pm8xxx.ko'),b'rtc-ko')
+        write(self.root/(dst_prefix+'load.py'),b'loader-py')
+        write(self.root/(dst_prefix+'np545_charger.ko'),b'old-sleep-charger')
+        write(self.root/'sys/kernel/notes',b'sleep-kernel')
+        write(self.root/'proc/cmdline',m.USB_MARKER)
+        write(self.root/(dst_prefix+'runtime.json'),'old-json')
+        src_prefix=f'sleep-maintenance/{img}/'
+        write(self.bundle/(src_prefix+'np545_charger.ko'),b'new-sleep-charger')
+        runtime=dict(marker=m.USB_MARKER,modules=[dict(name='np545_charger',
+                     note_sha256=hashlib.sha256(b'sleep-note').hexdigest())])
+        write(self.bundle/(src_prefix+'runtime.json'),json.dumps(runtime))
+        meta=json.loads((self.bundle/'PROVENANCE.json').read_text())
+        meta['kernel_notes_sha256'].append(sleep_notes)
+        meta['sleep_maintenance']={img:dict(
+            kernel_notes_sha256=sleep_notes,
+            preserved_files={
+                dst_prefix+'rtc-pm8xxx.ko':hashlib.sha256(b'rtc-ko').hexdigest(),
+                dst_prefix+'load.py':hashlib.sha256(b'loader-py').hexdigest(),
+            },
+            files={
+                src_prefix+'np545_charger.ko':dst_prefix+'np545_charger.ko',
+                src_prefix+'runtime.json':dst_prefix+'runtime.json',
+            },
+        )}
+        write(self.bundle/'PROVENANCE.json',json.dumps(meta))
+        write(self.bundle/'OFFLINE.json',json.dumps(dict(
+            passed=True,passed_checks=sorted(m.BASE_CHECKS|m.SLEEP_CHECKS))))
+        seal(self.bundle)
+        return img,dropin,legacy_dropin,self.root/dst_prefix
+
+    def test_sleep_dropin_preserved_and_sleep_runtime_updated(self):
+        img,dropin,legacy,live=self.sleep_fixture()
+        result=self.tool.install(self.bundle)
+        self.assertEqual(result['phase'],'installed')
+        self.assertEqual(result['updated_sleep_maintenance'],[img])
+        self.assertTrue(dropin.exists() and legacy.exists())
+        self.assertEqual((live/'np545_charger.ko').read_bytes(),b'new-sleep-charger')
+        self.assertEqual(json.loads((live/'runtime.json').read_text())['marker'],m.USB_MARKER)
+
+    def test_missing_or_misdirected_usb_loader_precedes_stop(self):
+        img,dropin,legacy,live=self.sleep_fixture()
+        dropin.unlink()
+        with self.assertRaisesRegex(ValueError,'missing or mismatched'):
+            self.tool.install(self.bundle)
+        write(dropin,m.loader_config('a'*64))
+        with self.assertRaisesRegex(ValueError,'unreviewed service override'):
+            self.tool.install(self.bundle)
+        write(dropin,m.loader_config(img))
+        write(self.root/'proc/cmdline','np545.daily=1')
+        with self.assertRaisesRegex(ValueError,'marker and running kernel'):
+            self.tool.install(self.bundle)
+        self.assertFalse(any(v[:2]==['systemctl','stop'] for v in self.tool.calls))
+
+    def test_regular_kernel_updates_installed_sleep_runtime(self):
+        img,dropin,legacy,live=self.sleep_fixture()
+        write(self.root/'sys/kernel/notes','kernel-id')
+        write(self.root/'proc/cmdline','np545.daily=1')
+        result=self.tool.install(self.bundle)
+        self.assertIsNone(result['before']['active_sleep_image'])
+        self.assertEqual((live/'np545_charger.ko').read_bytes(),b'new-sleep-charger')
+
+    def test_install_and_arm_use_one_lock(self):
+        with self.tool.path('run/np545-daily-boot.lock').open('w') as lock:
+            m.fcntl.flock(lock,m.fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.tool.install(self.bundle)
+        self.assertFalse(self.tool.calls)
+
+    def test_retry_after_package_before_runtime_exchange(self):
+        img,dropin,legacy,live=self.sleep_fixture()
+        with patch.object(m,'exchange',side_effect=OSError('interrupted')),self.assertRaises(OSError):
+            self.tool.install(self.bundle)
+        self.assertTrue(self.tool.installed)
+        self.assertEqual((live/'np545_charger.ko').read_bytes(),b'old-sleep-charger')
+        self.assertEqual((live/'runtime.json').read_text(),'old-json')
+        self.assertEqual(self.tool.install(self.bundle)['phase'],'installed')
+        self.assertEqual((live/'np545_charger.ko').read_bytes(),b'new-sleep-charger')
+
+    def test_retry_after_exchange_with_wrong_loaded_module(self):
+        img,dropin,legacy,live=self.sleep_fixture()
+        self.tool.failure='loaded-note'
+        with self.assertRaisesRegex(RuntimeError,'loaded sleep module differs'):
+            self.tool.install(self.bundle)
+        self.assertEqual((live/'np545_charger.ko').read_bytes(),b'new-sleep-charger')
+        self.tool.failure=''
+        self.assertEqual(self.tool.install(self.bundle)['phase'],'installed')
+
+    def test_same_version_noop_requires_matching_installed_identity(self):
+        self.tool.installed=True
+        original=self.tool.command
+        def wrong_identity(args,**kwargs):
+            if args[0]=='dpkg-query':
+                return types.SimpleNamespace(stdout='install ok installed|7.0.0-0|arm64',returncode=0)
+            return original(args,**kwargs)
+        with patch.object(self.tool,'command',side_effect=wrong_identity),self.assertRaisesRegex(ValueError,'matching package'):
+            self.tool.preflight(self.bundle)
+
+    def test_arm_uses_paired_runtime_and_rejects_missing_or_changed_files(self):
+        pack=runpy.run_path(str(SRC/'bundle-kernel-charging.py'))
+        arm=runpy.run_path(str(SRC/'install-sleep-charging-boot.py'))['verify_runtime']
+        img,dropin,legacy,live=self.sleep_fixture()
+        old=self.root/'boot-bundle'
+        entry=json.loads((self.bundle/'PROVENANCE.json').read_text())['sleep_maintenance'][img]
+        targets={str(Path('runtime')/Path(dst).name):'/'+dst for dst in entry['files'].values()}
+        metadata=dict(marker=m.USB_MARKER,runtime_files=targets)
+        write(old/'metadata.json',json.dumps(metadata))
+        write(old/'install-sleep-charging-boot.py','original')
+        write(old/'trial.EFI','original-EFI')
+        for source,dst in targets.items():write(old/source,(self.root/dst.lstrip('/')).read_bytes())
+        seal(old)
+        pack['pair_boot'](old,self.bundle,entry,metadata,SRC/'install-sleep-charging-boot.py')
+        seal(self.bundle)
+        self.tool.install(self.bundle)
+        for source,dst in targets.items():
+            arm(self.bundle/'usb-boot'/source,self.root/dst.lstrip('/'),True)
+        self.assertEqual((self.bundle/'usb-boot/trial.EFI').read_bytes(),b'original-EFI')
+        target=live/'np545_charger.ko'
+        for corrupt in (True,False):
+            if corrupt:target.write_bytes(b'bad')
+            else:target.unlink()
+            with self.assertRaises(ValueError):arm(self.bundle/'usb-boot/runtime/np545_charger.ko',target,True)
+
+    def test_probe_state_specific_caps(self):
+        valid=runpy.run_path(str(SRC/'probe-sleep-charge-cycle.py'))['valid_target']
+        for state,cap,temp in [('normal',3776,275),('cold',512,100),('precharge',512,275),
+                               ('cool',1216,180),('warm',1856,345)]:
+            voltage=8304000 if state=='warm' else 8760000
+            self.assertTrue(valid('charging-'+state,cap,voltage,temp))
+            self.assertFalse(valid('charging-'+state,cap+64,voltage,temp))
+        self.assertTrue(valid('charging-normal',2880,8568000,290))
+        self.assertFalse(valid('charging-normal',2880,8569000,290))
+        self.assertFalse(valid('charging-warm',1856,8760000,360))
+        self.assertTrue(valid('charging-warm',1856,8760000,360,legacy=True))
+        self.assertTrue(valid('cell-voltage-wait',0,8304000,360))
+        self.assertFalse(valid('cell-voltage-wait',512,8304000,360))
+        self.assertFalse(valid('charging-normal',3776,8760000,380))
+        self.assertFalse(valid('charging-normal',2944,8696000,275))
+        self.assertTrue(valid('charging-normal',2880,8696000,275))
+        self.assertFalse(valid('charging-normal',511,8760000,275))
+        self.assertTrue(valid('full-wait',0,8760000,275))
+
+    def test_probe_uses_voltage_logged_by_each_maintenance_round(self):
+        check=runpy.run_path(str(SRC/'probe-sleep-charge-cycle.py'))['check_stage']
+        before=dict(boot_id='same',fail=0,success=0,rtc_irq_count=4,
+                    input=dict(online=1,voltage_max=12000000,constant_charge_current=3776000,
+                               constant_charge_voltage=8760000),
+                    battery=dict(temp=290,current_now=700000),
+                    control='charging-normal error=0 stop_error=0 target_mA=3776',alarm='')
+        after=dict(before,success=1,rtc_irq_count=5)
+        log=('single-cycle test: prepare returned 0\n'
+             'RTC wake accepted, sampling charger\n'
+             'sleep maintenance 1: charging-warm input=12000 mV target=1856 mA actual=800 mA '
+             'temp=360 error=0 stop=0 voltage=8304 mV\n'
+             'single-cycle test: end resuming=1 cycles=1 ret=0')
+        self.assertEqual(len(check('rtc',before,after,log)),1)
+        with self.assertRaises(RuntimeError):
+            check('rtc',before,after,log.replace('voltage=8304','voltage=8760'))
+        self.assertEqual(len(check('rtc',before,after,log.replace(' voltage=8304 mV',''))),1)
+
+    def test_unreviewed_kernel_charge_dropin_rejected(self):
+        bad=self.root/'etc/systemd/system/np545-kernel-charge.service.d/97-sleep-usb-retention.conf'
+        write(bad,'[Service]\nExecStartPre=/bin/sh -c evil\n')
+        with self.assertRaises(ValueError):self.tool.install(self.bundle)
+        self.assertFalse(any(v[:2]==['systemctl','stop'] for v in self.tool.calls))
 
     def test_cli_limit_and_missing_measurements(self):
         old=(cli.SUPPLY,cli.LIMIT)

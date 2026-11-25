@@ -48,7 +48,7 @@ static int write_checked(struct nc_controller *c, u8 reg, u16 value)
 }
 static int set_current(struct nc_controller *c, int ma)
 {
-	if (ma < 0 || ma > 1024 || ma % 64)
+	if (ma < 0 || ma > NC_MAX_MA || ma % 64)
 		return -EINVAL;
 	TRY(write_checked(c, 0x14, ma));
 	c->target = ma;
@@ -77,14 +77,23 @@ static int settings(struct nc_controller *c, bool adopt)
 	opt = bq(c, 0x12); voltage = bq(c, 0x15); target = bq(c, 0x14);
 	host = bq(c, 0x3f); dpm = bq(c, 0x22);
 	TRY(opt); TRY(voltage); TRY(target); TRY(host); TRY(dpm);
-	if (opt != 0xe70e || (voltage != 8400 && voltage != 8696 && voltage != 8760))
+	if (opt != 0xe70e || (voltage != 8400 && voltage != NC_WARM_MV &&
+	    (voltage < NC_MIN_MAIN_MV || voltage > NC_PACK_MV || voltage % 8)))
 		return -ESTALE;
 	if (host != dpm || (host != 0x0900 && host != 0x2e00 && host != 0x3c00 && host != 0x4100))
 		return -ESTALE;
 	if (adopt) {
-		if (target && !(target <= 1024 && target % 64 == 0) &&
-		    !(voltage == 8696 && target == 2880) && !(voltage == 8760 && target == 3776))
+		int max_ma = voltage == NC_LOWER_PROFILE_MV ? NC_MAX_8696_MA :
+			     voltage == 8400 ? 1024 : NC_MAX_MA;
+		if (target && (target > max_ma || target % 64))
 			return -ESTALE;
+		/* Keep the firmware ceiling across our own voltage changes and detach.
+		 * An inherited derated setpoint cannot identify the higher profile.
+		 */
+		if (!c->voltage_ceiling)
+			c->voltage_ceiling = NC_PACK_MV;
+		if (voltage != c->voltage && voltage != 8400 && voltage != NC_PACK_MV)
+			c->voltage_ceiling = NC_LOWER_PROFILE_MV;
 		c->voltage = voltage;
 		c->input_raw = host;
 		c->target = target;
@@ -312,7 +321,7 @@ static int idle_input(struct nc_controller *c)
 static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refresh)
 {
 	struct nc_pd pd;
-	int ret, ac, sw, target;
+	int ret, ac, sw, target, voltage;
 	enum nc_state state;
 	u64 now = c->ops->now(c->ctx);
 	if (irq_detach)
@@ -376,20 +385,28 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		if (now < c->settle_until) { c->state = NC_SETTLING; return 0; }
 		return -ENOLINK;
 	}
-	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit, &state);
+	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
+			   c->voltage_ceiling, &voltage, &state);
 	TRY(target);
+	if (!voltage)
+		voltage = c->voltage;
 	if (target && c->began) {
 		c->positive |= c->sample.current_ma > 0;
 		if (!c->positive && now - c->began >= 10000)
 			return -ENODATA;
 	}
-	if (target != c->target || (target && (refresh || !c->last_write || now - c->last_write >= 45000))) {
-		if (target) {
+	if (voltage != c->voltage || target != c->target ||
+	    (target && (refresh || !c->last_write || now - c->last_write >= 45000))) {
+		if (target || voltage != c->voltage) {
 			TRY(nc_validate(&c->sample, c->ops->now(c->ctx)));
 			TRY(same_pd(c, c->pd.mv)); TRY(settings(c, false));
-			if (c->voltage == 8400) {
-				if (c->target || c->sample.request_mv < 8760) return -EPERM;
-				TRY(write_checked(c, 0x15, 8760)); c->voltage = 8760;
+			if (voltage != c->voltage) {
+				if (c->target)
+					TRY(set_current(c, 0));
+				TRY(write_checked(c, 0x15, voltage));
+				c->voltage = voltage;
+				TRY(same_pd(c, c->pd.mv));
+				TRY(settings(c, false));
 			}
 			TRY(nc_validate(&c->sample, c->ops->now(c->ctx)));
 		}
@@ -425,8 +442,9 @@ static bool sleep_ready(struct nc_controller *c)
 	if (!c->valid || !c->adopted || !c->pd.ready || c->fault || c->recovering)
 		return false;
 	switch (c->state) {
-	case NC_CHARGING: case NC_COLD: case NC_WARM: case NC_FULL:
-	case NC_LIMIT: case NC_THERMAL: case NC_REQUEST: case NC_QUALIFY:
+	case NC_CHARGING: case NC_COOL: case NC_COLD: case NC_WARM:
+	case NC_PRECHARGE: case NC_FULL: case NC_LIMIT: case NC_THERMAL:
+	case NC_REQUEST: case NC_QUALIFY: case NC_CELL_WAIT: case NC_VOLTAGE_WAIT:
 		return true;
 	default:
 		return false;

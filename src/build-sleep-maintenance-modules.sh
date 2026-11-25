@@ -12,6 +12,7 @@ done
 cat > "$out/stage/Kbuild" <<'BUILD'
 obj-m := np545_battery.o np545_charger.o np545_charge_sim.o np545_sleep_pm_test.o
 np545_charger-y := np545_charger_main.o np545_charge_core.o np545_charge_policy.o
+ccflags-y := -DNP545_S2IDLE_MAINTENANCE
 BUILD
 sha256sum "$base"/{Makefile,Module.symvers,vmlinux.symvers,arch/arm64/boot/Image} "$image/obj"/{Makefile,Module.symvers,vmlinux.symvers,arch/arm64/boot/Image} > "$out/kernel-before.sha256"
 unshare --user --map-root-user --mount --propagation private bash -euc '

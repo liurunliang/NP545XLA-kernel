@@ -37,14 +37,54 @@ def capture():
     return row
 
 
+# Temperature bounds include the hysteresis range reachable from the preceding band.
+CHARGE_BANDS = {'charging-normal': (3776, 151, 349), 'charging-cool': (1216, 101, 199),
+                'charging-cold': (512, 50, 119), 'charging-warm': (1856, 331, 400),
+                'charging-precharge': (512, 50, 400)}
+
+
+ZERO_STATES = ('full-wait', 'cell-voltage-wait', 'charge-voltage-wait')
+
+
+def valid_target(state, target, voltage_uv, temp, *, legacy=False):
+    if state == 'full-wait':
+        return target == 0
+    if state == 'cell-voltage-wait':
+        if legacy or target != 0 or not isinstance(temp, int):
+            return False
+        return (50 <= temp < 120 or 330 < temp <= 400 and voltage_uv == 8304000)
+    if state == 'charge-voltage-wait':
+        return (not legacy and target == 0 and isinstance(temp, int) and 50 <= temp <= 400
+                and (voltage_uv == 8304000 or isinstance(voltage_uv, int)
+                     and 8496000 <= voltage_uv < 8760000 and voltage_uv % 8000 == 0))
+    if state not in CHARGE_BANDS or not isinstance(temp, int):
+        return False
+    cap, low, high = CHARGE_BANDS[state]
+    if voltage_uv == 8696000:
+        cap = min(cap, 2880)
+    if legacy:
+        voltage_ok = voltage_uv in (8696000, 8760000)
+    else:
+        voltage_ok = (voltage_uv == 8304000 or
+                      isinstance(voltage_uv, int) and 8496000 <= voltage_uv <= 8760000
+                      and voltage_uv % 8000 == 0)
+        if state == 'charging-warm' or (state == 'charging-precharge' and temp >= 350):
+            voltage_ok = voltage_uv == 8304000
+    return (voltage_ok and low <= temp <= high
+            and 0 < target <= cap and target % 64 == 0)
+
+
 def healthy(row):
     control = row['control']
-    return (isinstance(control, str) and ' error=0 stop_error=0 ' in control
-            and row['input']['online'] == 1
-            and row['input']['voltage_max'] in (12000000, 15000000)
-            and (control.startswith('full-wait ') and row['input']['constant_charge_current'] == 0
-                 or control.startswith('charging-normal ') and isinstance(row['battery']['current_now'], int)
-                 and row['battery']['current_now'] > 0))
+    supply, battery = row['input'], row['battery']
+    if not isinstance(control, str) or ' error=0 stop_error=0 ' not in control:
+        return False
+    state = control.split()[0]
+    current = supply['constant_charge_current']
+    return (supply['online'] == 1 and supply['voltage_max'] in (12000000, 15000000)
+            and isinstance(current, int) and current % 1000 == 0
+            and valid_target(state, current // 1000, supply['constant_charge_voltage'], battery['temp'])
+            and (state in ZERO_STATES or isinstance(battery['current_now'], int) and battery['current_now'] > 0))
 
 
 def save(path, value):
@@ -130,12 +170,14 @@ def check_stage(stage, before, after, log):
         else:
             require('RTC wake accepted, sampling charger' in log, 'missing RTC wake attribution')
     for _, details in samples:
-        sample = re.fullmatch(r'(charging-normal|full-wait) input=(\d+) mV target=(\d+) mA '
-                              r'actual=(-?\d+) mA temp=(-?\d+) error=0 stop=0', details)
+        sample = re.fullmatch(r'(charging-(?:normal|cool|cold|warm|precharge)|full-wait|cell-voltage-wait|charge-voltage-wait) input=(\d+) mV '
+                              r'target=(\d+) mA actual=(-?\d+) mA temp=(-?\d+) error=0 stop=0(?: voltage=(\d+) mV)?', details)
         require(sample is not None and int(sample[2]) * 1000 == before['input']['voltage_max'],
                 'unexpected charger state or contract in maintenance sample')
-        require((sample[1] == 'charging-normal' and int(sample[3]) > 0 and int(sample[4]) > 0)
-                or (sample[1] == 'full-wait' and int(sample[3]) == 0),
+        logged_mv = sample[6]
+        voltage_uv = int(logged_mv) * 1000 if logged_mv else before['input']['constant_charge_voltage']
+        require(valid_target(sample[1], int(sample[3]), voltage_uv, int(sample[5]), legacy=logged_mv is None)
+                and (sample[1] in ZERO_STATES or int(sample[4]) > 0),
                 'inconsistent current in maintenance sample')
     return samples
 

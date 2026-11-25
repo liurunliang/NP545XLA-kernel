@@ -26,6 +26,12 @@ def publish(source,target):
     assert digest(target)==digest(source)
 
 
+def verify_runtime(source, target, required):
+    if target.is_symlink() or ((required or target.exists()) and
+            (not target.is_file() or digest(target) != digest(source))):
+        raise ValueError('boot bundle runtime mismatch: '+str(target))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=('check','install','arm'));p.add_argument('--bundle',type=Path,required=True)
     a=p.parse_args();b=a.bundle.resolve();assert os.geteuid()==0
@@ -45,7 +51,7 @@ def main():
         assert target.startswith('/usr/lib/np545xla-sleep-maintenance/'+meta['image']+'/') or target=='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
         assert '..' not in Path(target).parts and '..' not in Path(source).parts
         assert not Path(source).is_absolute()
-        assert not Path(target).exists() or digest(Path(target))==digest(b/source)
+        verify_runtime(b/source, Path(target), required=a.action=='arm')
     for line in (b/'SHA256SUMS').read_text().splitlines():
         sha,name=line.split('  ',1);assert re.fullmatch('[a-f0-9]{64}',sha)
         path=Path(name);assert not path.is_absolute() and '..' not in path.parts
@@ -121,7 +127,7 @@ def main():
                 assert digest(m/meta['checksum_path'].lstrip('/'))==digest(b/'Image.sum')
                 assert grub(flag,'list')==env_key+'='+('1' if a.action=='arm' else '0')
             if a.action!='check':
-                for source,target in runtime.items():assert digest(Path(target))==digest(b/source)
+                for source,target in runtime.items():verify_runtime(b/source, Path(target), required=True)
             assert sleep_before=={n:os.readlink('/etc/systemd/system/'+n+'.target') if os.path.islink('/etc/systemd/system/'+n+'.target') else None for n in sleep_before}
             print(json.dumps(dict(action=a.action,verified=True,efi_sha256=digest(loader),sleep_masks=sleep_before,rtc_loaded=False,rebooted=False)))
         finally:

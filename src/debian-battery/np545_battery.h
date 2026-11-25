@@ -3,5 +3,5 @@
 #define NP545_BATTERY_H
 #include "np545_charge_core.h"
 struct power_supply;
-int np545_battery_snapshot(struct power_supply *psy, struct nc_sample *sample);
+int np545_battery_charge_snapshot_v2(struct power_supply *psy, struct nc_sample *sample);
 #endif

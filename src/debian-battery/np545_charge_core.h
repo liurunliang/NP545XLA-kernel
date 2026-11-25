@@ -12,6 +12,16 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
+#define NC_MAX_MA 3776
+#define NC_MAX_8696_MA 2880
+#define NC_WARM_MA 1856
+#define NC_COOL_MA 1216
+#define NC_LOW_MA 512
+#define NC_WARM_MV 8304
+#define NC_LOWER_PROFILE_MV 8696
+#define NC_PACK_MV 8760
+#define NC_MIN_MAIN_MV (NC_LOWER_PROFILE_MV - 200)
+#define NC_PRECHARGE_MV 6200
 #define NC_SLEEP_INTERVAL_MS 30000U
 #define NC_SLEEP_MAX_GAP_MS 60000U
 
@@ -19,11 +29,12 @@ struct nc_sample {
 	int flags, capacity, temp, voltage_mv, current_ma, charge_mah;
 	int request_ma, request_mv;
 	u64 stamp_ms, duration_ms;
+	int design_mah, full_mah, cell_mv[4];
 };
 enum nc_state {
 	NC_WAIT_INPUT, NC_NEGOTIATING, NC_SETTLING, NC_CHARGING,
-	NC_COLD, NC_WARM, NC_FULL, NC_LIMIT, NC_THERMAL, NC_REQUEST,
-	NC_QUALIFY, NC_RECOVERY, NC_FAULT, NC_SUSPENDED,
+	NC_COOL, NC_COLD, NC_WARM, NC_PRECHARGE, NC_FULL, NC_LIMIT,
+	NC_THERMAL, NC_REQUEST, NC_QUALIFY, NC_RECOVERY, NC_FAULT, NC_SUSPENDED, NC_CELL_WAIT, NC_VOLTAGE_WAIT,
 };
 struct nc_policy {
 	int limit, band, last_target, qualified;
@@ -53,14 +64,14 @@ struct nc_controller {
 	struct nc_pd pd;
 	enum nc_state state;
 	int limit, target, voltage, input_raw, fault, stop_error, failures, good;
-	int last_pd_error;
+	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
 	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping;
 	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
 };
 int nc_validate(const struct nc_sample *s, u64 now);
 int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
-	      int limit, enum nc_state *state);
+	      int limit, int ceiling_mv, int *voltage_mv, enum nc_state *state);
 void nc_policy_pause(struct nc_policy *p, u64 now);
 const char *nc_state_name(enum nc_state state);
 int nc_read_pd(struct nc_controller *c, struct nc_pd *pd);
