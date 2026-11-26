@@ -13,6 +13,7 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--disk", type=Path, required=True)
 p.add_argument("--output", type=Path, required=True)
 p.add_argument("--metadata", type=Path)
+p.add_argument("--promoted", action="store_true")
 a = p.parse_args()
 meta = json.loads(a.metadata.read_text()) if a.metadata else {}
 key = meta.get("env_key", "np545_sleepcharge_once")
@@ -25,11 +26,11 @@ qemu = Path(shutil.which("qemu-system-aarch64"))
 firmware = qemu.parent.parent / "share/qemu"
 header = b"# GRUB Environment Block\n"
 data = disk.read_bytes()
-needle = (key+"=1\n").encode()
-assert data.count(needle) == 1
-variable_offset = data.index(needle)
-offset = data.rfind(header, 0, variable_offset)
-assert 0 <= offset < variable_offset < offset + 1024
+needle = (key + ("=0\n" if a.promoted else "=1\n")).encode()
+blocks = [m.start() for m in re.finditer(re.escape(header), data)
+          if needle in data[m.start():m.start()+1024]]
+assert len(blocks) == 1
+offset = blocks[0]
 
 
 def flag():
@@ -42,20 +43,26 @@ def flag():
     return matches[0].decode()
 
 
-assert flag() == "1"
+assert flag() == ("0" if a.promoted else "1")
 results = []
-boots = [("armed", "Debian-"+entry), ("next-boot", "Debian-latest-media")]
-if marker in ("np545.sleepattach=1", "np545.dualport=1", "np545.dualwake=1"):
-    boots.append(("usb-fallback", "Debian-sleep-usb-retention"))
-if marker in ("np545.dualport=1", "np545.dualwake=1"):
-    boots.append(("attach-fallback", "Debian-sleep-input-attach"))
-if marker == "np545.dualwake=1":
-    boots.append(("dual-fallback", "Debian-dual-port-charging"))
+if a.promoted:
+    boots = [("promoted-default", "Debian-"+entry), ("previous-fallback", "Debian-latest-media")]
+else:
+    boots = [("armed", "Debian-"+entry), ("next-boot", "Debian-latest-media")]
+    if marker in ("np545.sleepattach=1", "np545.dualport=1", "np545.dualwake=1", "np545.latestcharge=1"):
+        boots.append(("usb-fallback", "Debian-sleep-usb-retention"))
+    if marker in ("np545.dualport=1", "np545.dualwake=1", "np545.latestcharge=1"):
+        boots.append(("attach-fallback", "Debian-sleep-input-attach"))
+    if marker in ("np545.dualwake=1", "np545.latestcharge=1"):
+        boots.append(("dual-fallback", "Debian-dual-port-charging"))
+    if marker == "np545.latestcharge=1":
+        boots.append(("dualwake-fallback", "Debian-dual-input-wake"))
 for label, expected in boots:
     if label.endswith("-fallback"):
         # Change only the fallback environment block in the temporary probe disk.
         fallback_key = {"usb-fallback": "sleepusb", "attach-fallback": "sleepattach",
-                        "dual-fallback": "dualport"}[label]
+                        "dual-fallback": "dualport", "dualwake-fallback": "dualwake",
+                        "previous-fallback": "media"}[label]
         fallback = f"np545_{fallback_key}_once=0\n".encode()
         blocks = [m.start() for m in re.finditer(re.escape(header), data)
                   if fallback in data[m.start():m.start()+1024]]
@@ -91,10 +98,13 @@ for label, expected in boots:
             else:
                 raise TimeoutError(f"{label}: GRUB probe timed out")
             assert f"NSLEEP_PROBE_ENTRY={expected}" in text, text[-3000:]
-            if label == "armed":
+            if label in ("armed", "promoted-default"):
                 assert "NSLEEP_ARG="+marker in text
                 assert "NSLEEP_ARG=np545.gpiocharge=1" in text
                 assert "NSLEEP_ARG=systemd.mask=" not in text
+            elif label == "previous-fallback":
+                assert "NSLEEP_ARG=np545.gpiocharge=1" in text
+                assert "NSLEEP_ARG="+marker not in text
             elif label.endswith("-fallback"):
                 assert f"NSLEEP_ARG=np545.{fallback_key}=1" in text
                 assert "NSLEEP_ARG="+marker not in text

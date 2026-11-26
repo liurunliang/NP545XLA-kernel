@@ -65,13 +65,14 @@ def main():
             'np545xla-usb-retention-wifi-sleep_1.0-1_all.deb',
             'np545xla-usb-retention-wifi-sleep_1.0-2_all.deb',
             'np545xla-usb-retention-wifi-sleep_1.0-3_all.deb',
-            'np545xla-usb-retention-wifi-sleep_1.0-4_all.deb'}
+            'np545xla-usb-retention-wifi-sleep_1.0-4_all.deb',
+            'np545xla-usb-retention-wifi-sleep_1.0-5_all.deb'}
         if attach:
-            assert wifi_package.endswith(('_1.0-2_all.deb', '_1.0-3_all.deb', '_1.0-4_all.deb'))
+            assert wifi_package.endswith(('_1.0-2_all.deb', '_1.0-3_all.deb', '_1.0-4_all.deb', '_1.0-5_all.deb'))
         if dual:
-            assert wifi_package.endswith(('_1.0-3_all.deb', '_1.0-4_all.deb'))
+            assert wifi_package.endswith(('_1.0-3_all.deb', '_1.0-4_all.deb', '_1.0-5_all.deb'))
         if dual_wake:
-            assert wifi_package.endswith('_1.0-4_all.deb')
+            assert wifi_package.endswith(('_1.0-4_all.deb', '_1.0-5_all.deb'))
         assert command('dpkg-deb','-f',str(b/wifi_package),'Package')=='np545xla-usb-retention-wifi-sleep'
         assert digest(b/wifi_package)+'  '+wifi_package in (b/'SHA256SUMS').read_text().splitlines()
     assert command('uname','-r')=='7.0.0'

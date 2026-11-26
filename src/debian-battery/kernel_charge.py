@@ -54,9 +54,20 @@ def snapshot():
     return row
 
 
+def dual_port_enabled():
+    try:
+        flags = Path('/proc/cmdline').read_text().split()
+    except OSError:
+        return False
+    return bool({'np545.dualport=1', 'np545.dualwake=1', 'np545.latestcharge=1'}.intersection(flags))
+
+
 def start():
     limit = configured_limit()
-    command('modprobe', 'np545_charger', 'charge_limit=' + str(limit))
+    args = ['modprobe', 'np545_charger', 'charge_limit=' + str(limit)]
+    if dual_port_enabled():
+        args.append('dual_port=1')
+    command(*args)
     until = time.monotonic() + 15
     while time.monotonic() < until:
         if (BOARD / 'driver').exists() and (SUPPLY / 'charge_control_end_threshold').exists():

@@ -178,7 +178,7 @@ fi
         meta['runtime_files'][dropin]='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
     if a.usb_retention or attach:
         subprocess.run(['bash', str(src/'build-debian-wifi-sleep.sh'), str(out)], check=True)
-        meta['wifi_sleep_package'] = 'np545xla-usb-retention-wifi-sleep_1.0-4_all.deb'
+        meta['wifi_sleep_package'] = 'np545xla-usb-retention-wifi-sleep_1.0-5_all.deb'
     (out/'metadata.json').write_text(json.dumps(meta,indent=2)+'\n')
     (out/'OFFLINE.json').write_text(json.dumps(tests,indent=2)+'\n')
     (out/'SHA256SUMS').write_text(''.join(digest(f)+'  '+str(f.relative_to(out))+'\n' for f in sorted(out.rglob('*')) if f.is_file()))

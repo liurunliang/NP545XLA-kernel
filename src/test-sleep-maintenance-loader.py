@@ -114,6 +114,17 @@ class LoaderTests(unittest.TestCase):
         loader.main()
         self.assertIn('dual_port=1', self.calls[-1])
 
+    def test_latest_charging_loads_dual_port_and_isolates_from_other_entries(self):
+        self.put('/proc/cmdline', b'np545.latestcharge=1')
+        self.meta['marker'] = 'np545.dualwake=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertFalse(self.calls)
+        self.meta['marker'] = 'np545.latestcharge=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertIn('dual_port=1', self.calls[-1])
+
     def test_load_order_limit_and_idempotence(self):
         loader.main(); self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.calls[-1][-1], 'charge_limit=80')
