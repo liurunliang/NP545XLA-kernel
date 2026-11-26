@@ -45,12 +45,18 @@ def flag():
 assert flag() == "1"
 results = []
 boots = [("armed", "Debian-"+entry), ("next-boot", "Debian-latest-media")]
-if marker == "np545.sleepattach=1":
+if marker in ("np545.sleepattach=1", "np545.dualport=1", "np545.dualwake=1"):
     boots.append(("usb-fallback", "Debian-sleep-usb-retention"))
+if marker in ("np545.dualport=1", "np545.dualwake=1"):
+    boots.append(("attach-fallback", "Debian-sleep-input-attach"))
+if marker == "np545.dualwake=1":
+    boots.append(("dual-fallback", "Debian-dual-port-charging"))
 for label, expected in boots:
-    if label == "usb-fallback":
+    if label.endswith("-fallback"):
         # Change only the fallback environment block in the temporary probe disk.
-        fallback = b"np545_sleepusb_once=0\n"
+        fallback_key = {"usb-fallback": "sleepusb", "attach-fallback": "sleepattach",
+                        "dual-fallback": "dualport"}[label]
+        fallback = f"np545_{fallback_key}_once=0\n".encode()
         blocks = [m.start() for m in re.finditer(re.escape(header), data)
                   if fallback in data[m.start():m.start()+1024]]
         assert len(blocks) == 1
@@ -89,8 +95,8 @@ for label, expected in boots:
                 assert "NSLEEP_ARG="+marker in text
                 assert "NSLEEP_ARG=np545.gpiocharge=1" in text
                 assert "NSLEEP_ARG=systemd.mask=" not in text
-            elif label == "usb-fallback":
-                assert "NSLEEP_ARG=np545.sleepusb=1" in text
+            elif label.endswith("-fallback"):
+                assert f"NSLEEP_ARG=np545.{fallback_key}=1" in text
                 assert "NSLEEP_ARG="+marker not in text
             else:
                 assert "NSLEEP_ARG=np545.gpiocharge=1" in text
@@ -102,7 +108,7 @@ for label, expected in boots:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-    if label == "usb-fallback":
+    if label.endswith("-fallback"):
         with disk.open("rb") as f:
             f.seek(previous)
             assert f.read(len(fallback)) == fallback, "fallback one-shot was not cleared"

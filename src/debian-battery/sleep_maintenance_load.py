@@ -12,7 +12,7 @@ def digest(path):
 
 def main():
     flags = Path('/proc/cmdline').read_text().split()
-    if not {'np545.sleepcharge=1', 'np545.sleepcheck=1', 'np545.sleepusb=1', 'np545.sleepattach=1', 'np545.sleeppcie=1'}.intersection(flags):
+    if not {'np545.sleepcharge=1', 'np545.sleepcheck=1', 'np545.sleepusb=1', 'np545.sleepattach=1', 'np545.dualport=1', 'np545.dualwake=1', 'np545.sleeppcie=1'}.intersection(flags):
         return
     bundle = Path(__file__).resolve().parent
     meta = json.loads((bundle/'runtime.json').read_text())
@@ -33,9 +33,14 @@ def main():
             args = ['insmod', str(module)]
             if item['name'] == 'np545_charger':
                 args.append('charge_limit='+str(limit))
+                if meta.get('marker') in ('np545.dualport=1', 'np545.dualwake=1'):
+                    args.append('dual_port=1')
             subprocess.run(args, check=True, timeout=20)
         if digest(sysmodule/'notes/.note.gnu.build-id') != item['note_sha256']:
             raise RuntimeError('loaded module differs: '+item['name'])
+    if meta.get('marker') in ('np545.dualport=1', 'np545.dualwake=1'):
+        if Path('/sys/module/np545_charger/parameters/dual_port').read_text().strip() != 'Y':
+            raise RuntimeError('IC19 support was not enabled at module load')
     if not Path('/sys/devices/platform/np545-charger/driver').exists():
         raise RuntimeError('sleep-maintenance charger did not bind')
     print(json.dumps(dict(sleep_maintenance_modules=True, automatic_suspend=False,

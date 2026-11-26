@@ -651,7 +651,10 @@
 		drive-strength = <2>;
 	};
 
-	/* I2C5 — SAR sensor 1 (QUP0 SE5, pins gpio119/gpio120) */
+	/* Legacy daily DT routing. Samsung PEP assigns I2C6 (QUP0 SE5) to
+	 * GPIO121/122. The dual-port trial applies that routing to its own
+	 * DTB and uses the released GPIO119 for the IC19 interrupt.
+	 */
 	i2c5_active: i2c5-active-state {
 		pins = "gpio119", "gpio120";
 		function = "qup5";

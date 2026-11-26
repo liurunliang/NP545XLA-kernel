@@ -1,0 +1,128 @@
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -638,6 +638,12 @@
+ };
+ int pm_maintenance_enable_events(void);
+ int s2idle_register_maintenance(const struct s2idle_maintenance_ops *ops);
++/* Both inputs share input_dev. The IRQ passed to attached_irq has undergone
++ * the same exclusive wake attribution as the primary input.
++ */
++#define S2IDLE_MAINTENANCE_DUAL_INPUT 1
++int s2idle_register_input_pair(const struct s2idle_maintenance_ops *ops,
++			       int second_irq, bool (*attached_irq)(void *, int, bool));
+ void s2idle_unregister_maintenance(const struct s2idle_maintenance_ops *ops);
+ /* A token represents one completed event from one wakeup source and one IRQ.
+  * It never permits clearing another IRQ, pending event or simultaneous wake.
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -68,6 +68,8 @@
+ static int maintenance_irq;
+ static bool watching_input, parked_input;
+ static struct pm_maintenance_wakeup input_wakeup;
++static int secondary_input_irq;
++static bool (*input_attached_irq)(void *data, int irq, bool armed);
+ 
+ static void maintenance_alarm(struct rtc_device *rtc)
+ {
+@@ -137,19 +139,41 @@
+ 	return maintenance_ops->end(maintenance_ops->data, false);
+ }
+ 
++/* The two lines belong to one wake source, so both share the same event
++ * counters at arm time. A failed consume leaves the pending wake intact.
++ * Simultaneous or unrelated events must take the ordinary resume path.
++ */
++static int maintenance_consume_input(void)
++{
++	struct pm_maintenance_wakeup token = input_wakeup;
++
++	if (pm_maintenance_consume(&token))
++		return token.irq;
++	token.irq = secondary_input_irq;
++	if (token.irq && pm_maintenance_consume(&token))
++		return token.irq;
++	return 0;
++}
++
+ static bool maintenance_again(void)
+ {
+-	bool armed;
++	bool armed, accepted;
++	int irq;
+ 
+ 	if (parked_input)
+ 		return false;
+ 	if (watching_input) {
+ 		maintenance_ops->unwatch_input(maintenance_ops->data);
+ 		watching_input = false;
+-		if (!pm_maintenance_consume(&input_wakeup))
++		irq = maintenance_consume_input();
++		if (!irq)
+ 			return false;
+ 		armed = maintenance_arm();
+-		if (maintenance_ops->attached(maintenance_ops->data, armed) && armed)
++		if (input_attached_irq)
++			accepted = input_attached_irq(maintenance_ops->data, irq, armed);
++		else
++			accepted = maintenance_ops->attached(maintenance_ops->data, armed);
++		if (accepted && armed)
+ 			return true;
+ 		maintenance_cancel();
+ 		if (pm_wakeup_pending())
+@@ -184,7 +208,8 @@
+ 	maintenance_ops->end(maintenance_ops->data, true);
+ }
+ 
+-int s2idle_register_maintenance(const struct s2idle_maintenance_ops *ops)
++static int register_maintenance(const struct s2idle_maintenance_ops *ops, int second_irq,
++				bool (*attached_irq)(void *, int, bool))
+ {
+ 	struct rtc_device *rtc;
+ 	unsigned int flags;
+@@ -193,7 +218,7 @@
+ 	if (!ops || !ops->begin || !ops->again || !ops->end || !ops->rtc_name ||
+ 	    ops->period_seconds < 2 || ops->period_seconds > 30)
+ 		return -EINVAL;
+-	if (ops->watch_input && (!ops->unwatch_input || !ops->attached ||
++	if (ops->watch_input && (!ops->unwatch_input || (!ops->attached && !attached_irq) ||
+ 				 !ops->input_dev || ops->input_irq <= 0))
+ 		return -EINVAL;
+ 	flags = lock_system_sleep();
+@@ -216,12 +241,28 @@
+ 	maintenance_rtc = rtc;
+ 	maintenance_irq = irq;
+ 	rtc_timer_init(&maintenance_timer, maintenance_alarm, rtc);
++	secondary_input_irq = second_irq;
++	input_attached_irq = attached_irq;
+ 	maintenance_ops = ops;
+ out:
+ 	unlock_system_sleep(flags);
+ 	return ret;
+ }
++int s2idle_register_maintenance(const struct s2idle_maintenance_ops *ops)
++{
++	return register_maintenance(ops, 0, NULL);
++}
+ EXPORT_SYMBOL_GPL(s2idle_register_maintenance);
++
++int s2idle_register_input_pair(const struct s2idle_maintenance_ops *ops,
++			       int second_irq, bool (*attached_irq)(void *, int, bool))
++{
++	if (!ops || !ops->watch_input || !attached_irq ||
++	    second_irq <= 0 || second_irq == ops->input_irq)
++		return -EINVAL;
++	return register_maintenance(ops, second_irq, attached_irq);
++}
++EXPORT_SYMBOL_GPL(s2idle_register_input_pair);
+ 
+ void s2idle_unregister_maintenance(const struct s2idle_maintenance_ops *ops)
+ {
+@@ -230,6 +271,8 @@
+ 	if (maintenance_ops == ops) {
+ 		maintenance_cancel();
+ 		maintenance_ops = NULL;
++		secondary_input_irq = 0;
++		input_attached_irq = NULL;
+ 		rtc_class_close(maintenance_rtc);
+ 		maintenance_rtc = NULL;
+ 	}

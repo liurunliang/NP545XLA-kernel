@@ -45,7 +45,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@; do
     else
         [ "$(cat "$p/begins")" = 0 ] || fail idle_started_rtc
         expected=0
-        [ "$scenario" != 7 ] || expected=1
+        case "$scenario" in 7|10) expected=1;; esac
         [ "$scenario" != 9 ] || expected=2
         [ "$(cat "$p/attachments")" = "$expected" ] || fail input_attribution
     fi
@@ -57,7 +57,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@; do
     case "$scenario" in
         0) want=3; early=3;;
         3|4) want=1; early=1;;
-        7) want=1; early=2;;
+        7|10) want=1; early=2;;
         9) want=2; early=4;;
         *) want=0; early=1;;
     esac
@@ -80,8 +80,9 @@ def main():
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--qemu', default='qemu-system-aarch64')
     p.add_argument('--input-wake', action='store_true')
+    p.add_argument('--dual-input', action='store_true')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=False)
-    cpio.INIT = INIT.replace('@INPUT@', '7 8 9' if a.input_wake else '')
+    cpio.INIT = INIT.replace('@INPUT@', '7 8 9 10 11' if a.dual_input else '7 8 9' if a.input_wake else '')
     ramdisk = a.output.resolve()/'test.cpio'
     ramdisk.write_bytes(cpio.archive({'bin/busybox': a.busybox, 'test.ko': a.module}))
     serial = a.output.resolve()/'serial.log'
@@ -102,8 +103,10 @@ def main():
         assert not any(x in trace for x in ('NS_PM_FAIL', 'BUG:', 'WARNING:', 'Oops:')), trace[-7000:]
         results = re.findall(r'NS_PM_OK scenario=(\d+) cycles=(\d+)', trace)
         expected = [('0','3'), ('1','0'), ('2','0'), ('3','1'), ('4','1'), ('5','0'), ('6','0')]
-        if a.input_wake:
+        if a.input_wake or a.dual_input:
             expected.extend([('7','1'), ('8','0'), ('9','2')])
+        if a.dual_input:
+            expected.extend([('10','1'), ('11','0')])
         assert results == expected, results
         assert trace.count('PM: suspend entry (s2idle)') == len(expected)
         assert trace.count('PM: suspend exit') == len(expected)

@@ -49,6 +49,8 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(args[0], 'insmod'); self.calls.append(args)
         name = Path(args[1]).stem
         self.put('/sys/module/'+name+'/notes/.note.gnu.build-id', b'note-'+name.encode())
+        if 'dual_port=1' in args:
+            self.put('/sys/module/np545_charger/parameters/dual_port', b'Y')
         if name == 'np545_charger' and self.bind_driver:
             (self.root/'sys/devices/platform/np545-charger/driver').mkdir(parents=True)
 
@@ -87,6 +89,30 @@ class LoaderTests(unittest.TestCase):
         self.put('/proc/cmdline', b'np545.sleepattach=1')
         loader.main()
         self.assertEqual(len(self.calls), 3)
+
+    def test_dual_entry_verifies_opt_in(self):
+        self.meta['marker'] = 'np545.dualport=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        self.put('/proc/cmdline', b'np545.sleepattach=1')
+        loader.main()
+        self.assertFalse(self.calls)
+        self.put('/proc/cmdline', b'np545.dualport=1')
+        loader.main()
+        self.assertIn('dual_port=1', self.calls[-1])
+        self.put('/sys/module/np545_charger/parameters/dual_port', b'N')
+        with self.assertRaises(RuntimeError):
+            loader.main()
+
+    def test_dual_wake_does_not_load_the_other_dual_port_kernel(self):
+        self.put('/proc/cmdline', b'np545.dualwake=1')
+        self.meta['marker'] = 'np545.dualport=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertFalse(self.calls)
+        self.meta['marker'] = 'np545.dualwake=1'
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertIn('dual_port=1', self.calls[-1])
 
     def test_pcie_candidate_isolated_from_usb_candidate(self):
         self.meta['marker'] = 'np545.sleeppcie=1'

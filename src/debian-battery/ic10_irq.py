@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Timestamp input edges independently of the existing IC10 hotplug policy."""
+import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -54,9 +55,16 @@ def counts():
     return rows
 
 
-def pd_state():
+def pd_state(label, kernel_status):
+    if kernel_status:
+        board = Path("/sys/devices/platform/np545-charger")
+        try:
+            return {name: (board / name).read_text().strip()
+                    for name in ("active_port", "control_state", "pd_observation")}
+        except OSError as exc:
+            return {"errno": exc.errno}
     try:
-        pd = port("ic10")
+        pd = port(label)
         return {key: pd.get(key) for key in ("state_hex", "stable_state", "attached",
                                             "selected_pdo", "requested_mV", "requested_mA")}
     except OSError as exc:
@@ -68,11 +76,15 @@ def stop(*unused):
     stopped = True
 
 
-def run():
+def run(label="ic10", kernel_status=False):
     args = set(Path("/proc/cmdline").read_text().split())
-    if (not {"np545.ic10irq=1", "np545.hotplug=1", "np545.battery=1"} <= args
+    required = ({"np545.sleepattach=1", "np545.battery=1"} if label == "ic19" else
+                {"np545.ic10irq=1", "np545.hotplug=1", "np545.battery=1"})
+    if label == "ic19" and "np545.dualport=1" in args:
+        required = {"np545.dualport=1", "np545.battery=1"}
+    if (not required <= args
             or b"samsung,np545xla" not in (DT / "compatible").read_bytes().split(b"\0")):
-        raise SystemExit("select the IC10 IRQ trace trial")
+        raise SystemExit(f"missing board or test entry for {label}")
     with ExitStack() as stack:
         chip = None
         for path in sorted(Path("/dev").glob("gpiochip*")):
@@ -86,9 +98,9 @@ def run():
         requests = {}
         initial = lines()
         settings = gpiod.LineSettings(direction=Direction.INPUT, bias=Bias.AS_IS,
-                                      edge_detection=Edge.FALLING, event_clock=Clock.MONOTONIC)
+                                      edge_detection=Edge.BOTH if label == "ic19" else Edge.FALLING, event_clock=Clock.MONOTONIC)
         log("baseline", boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            lines=initial, irqs=counts())
+            port=label, lines=initial, irqs=counts())
         for pin, (state, owner) in initial.items():
             info = chip.get_line_info(pin)
             if (not re.match(r"in\s+(high|low)\s+func0\b", state) or owner != "UNCLAIMED"
@@ -96,7 +108,7 @@ def run():
                 log("passive-only", pin=pin, state=state, owner=owner)
                 continue
             try:
-                req = stack.enter_context(chip.request_lines({pin: settings}, consumer="np545-ic10-irq",
+                req = stack.enter_context(chip.request_lines({pin: settings}, consumer=f"np545-{label}-irq",
                                                              event_buffer_size=128))
             except OSError as exc:
                 log("unavailable", pin=pin, errno=exc.errno)
@@ -121,7 +133,7 @@ def run():
                 continue
             start = boottime()
             levels = {pin: req.get_value(pin).value for pin, req in requests.items()}
-            pd = pd_state()
+            pd = pd_state(label, kernel_status)
             snapshot = (levels, pd)
             if snapshot != last or items or now >= heartbeat:
                 log("sample", start_ns=start, levels=levels, pd=pd, irqs=counts())
@@ -135,4 +147,8 @@ def run():
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", choices=("ic10", "ic19"), default="ic10")
+    parser.add_argument("--kernel-status", action="store_true", help="Use charger sysfs instead of reading a PD mailbox")
+    options = parser.parse_args()
+    run(options.port, options.kernel_status)

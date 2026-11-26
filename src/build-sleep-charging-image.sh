@@ -2,7 +2,7 @@
 # Isolated M1 kernel: accepted board fixes + RTC alarm support, no wall-clock writes.
 set -euo pipefail
 export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
-[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints || $4 == --sleep-attach || $4 == --usb-retention || $4 == --pcie-retention ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints|--usb-retention|--sleep-attach|--pcie-retention]" >&2; exit 2; }
+[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints || $4 == --sleep-attach || $4 == --dual-input || $4 == --usb-retention || $4 == --pcie-retention ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints|--usb-retention|--sleep-attach|--dual-input|--pcie-retention]" >&2; exit 2; }
 maintenance=${4:-}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath "$1")
@@ -26,10 +26,13 @@ if [[ -n $maintenance ]]; then
     done
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-maintenance.patch"
 fi
-if [[ $maintenance == --sleep-attach ]]; then
+if [[ $maintenance == --sleep-attach || $maintenance == --dual-input ]]; then
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-input-wake.patch"
 fi
-if [[ $maintenance == --sleep-attach || $maintenance == --usb-retention || $maintenance == --pcie-retention ]]; then
+if [[ $maintenance == --dual-input ]]; then
+    patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-dual-input-wake.patch"
+fi
+if [[ $maintenance == --sleep-attach || $maintenance == --dual-input || $maintenance == --usb-retention || $maintenance == --pcie-retention ]]; then
     extra=drivers/clk/qcom/gcc-sc8180x.c
     mkdir -p "$out/overlay/$(dirname "$extra")"
     cp "$src/$extra" "$out/overlay/$extra"

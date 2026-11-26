@@ -41,6 +41,14 @@ class AckTests(unittest.TestCase):
         self.assertEqual(self.log.call_args.kwargs["after"], 1)
         self.assertEqual(self.log.call_args.kwargs["seq"], 4)
 
+    def test_second_port_clears_only_its_line_without_publishing_primary_detach(self):
+        self.chip.word.side_effect = {0x20: 0, 0x60: 0xa0}.__getitem__
+        with patch.object(ack, 'ACK_DETACH') as primary_detach:
+            self.assertEqual(ack.acknowledge(self.chip, self.line, 1, pin=119), (0, True))
+            primary_detach.with_suffix.assert_not_called()
+        self.assertEqual([call.args for call in self.line.get_value.call_args_list], [(119,)] * 3)
+        self.send.assert_called_once_with(self.chip, b'\x00\x10\x01')
+
     def test_high_line_or_released_before_write(self):
         for levels in ([Value.ACTIVE], [Value.INACTIVE, Value.ACTIVE]):
             self.line.get_value.side_effect = levels

@@ -68,6 +68,15 @@ static bool attached(void *data, bool armed)
 }
 #endif
 
+#ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
+static bool attached_irq(void *data, int irq, bool armed)
+{
+	if (irq != of_irq_get(rtc->dev.parent->of_node, 0))
+		errors++;
+	return attached(data, armed);
+}
+#endif
+
 static bool begin(void *data)
 {
 	begins++;
@@ -85,7 +94,7 @@ static bool again(void *data)
 		pm_system_wakeup();
 	if (scenario == 4)
 		pm_wakeup_event(&board->dev, 0);
-	return scenario != 7 && scenario != 9 && cycles < 3;
+	return scenario != 7 && scenario != 9 && scenario != 10 && cycles < 3;
 }
 static int end(void *data, bool resuming)
 {
@@ -111,7 +120,7 @@ static int test_early(struct device *dev)
 	if (early == 1) {
 		if (scenario == 1)
 			pm_system_wakeup();
-		if (scenario == 2 || scenario == 8)
+		if (scenario == 2 || scenario == 8 || scenario == 11)
 			pm_wakeup_event(dev, 0);
 		if (scenario == 5)
 			pm_stay_awake(dev);
@@ -146,7 +155,7 @@ static int __init start(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 9)
+	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 11)
 		return -ENODEV;
 	rtc = rtc_class_open("rtc0");
 	if (!rtc)
@@ -168,7 +177,16 @@ static int __init start(void)
 		ops.attached = attached;
 	}
 #endif
-	ret = s2idle_register_maintenance(&ops);
+#ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
+	if (scenario >= 10) {
+		int external_irq = ops.input_irq;
+
+		/* The unused first line must not match the external PL031 IRQ. */
+		ops.input_irq = external_irq + 1;
+		ret = s2idle_register_input_pair(&ops, external_irq, attached_irq);
+	} else
+#endif
+		ret = s2idle_register_maintenance(&ops);
 	if (ret) {
 		platform_device_unregister(board);
 		goto unregister;

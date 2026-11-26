@@ -12,7 +12,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 release=$(cat "$obj/include/config/kernel.release")
 [[ $release == 7.0.0 ]]
-version=$release-6
+version=$release-7
 for source in np545_battery.c np545_battery.h np545_charge_core.h np545_charge_core.c np545_charge_policy.c np545_charger_main.c np545_charge_sim.c; do
     cp "$here/debian-battery/$source" "$stage/"
 done

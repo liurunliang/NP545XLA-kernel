@@ -30,6 +30,7 @@ static bool cable_on_second, both_sinks, no_contract;
 static unsigned int wrong_port_writes, inactive_reads;
 static struct gpio_chip gpio;
 static int irq, mv = 15000, soc = 90, temp = 290, volts = 8400, flags = 0x80;
+static bool second_low;
 static bool offer12 = true, low, fail_charge, pd_quiet, source_unattached;
 static int full_mah = 5263;
 static u16 regs[256];
@@ -118,8 +119,12 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 	} else if (count == 1 && !(msgs[0].flags & I2C_M_RD)) {
 		data = msgs[0].buf;
 		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len >= 3 && data[0] == 0 && data[1] == 0x10) {
-			if (msgs[0].len == 3 && data[2] == 1) low = false;
-			else if (msgs[0].len >= 4 && data[2] == 3) {
+			if (msgs[0].len == 3 && data[2] == 1) {
+				if (adap == &second_bus)
+					second_low = false;
+				else
+					low = false;
+			} else if (msgs[0].len >= 4 && data[2] == 3) {
 				switch (data[3]) {
 				case 0x92: break;
 				case 3: selected = data[4]; selections++; break;
@@ -150,8 +155,8 @@ static u32 functionality(struct i2c_adapter *a) { return I2C_FUNC_I2C | I2C_FUNC
 static const struct i2c_algorithm algo = { .master_xfer = transfer, .functionality = functionality };
 static int direction(struct gpio_chip *gc, unsigned int offset) { return 1; }
 static int input(struct gpio_chip *gc, unsigned int offset) { return 0; }
-static int get(struct gpio_chip *gc, unsigned int offset) { return !READ_ONCE(low); }
-static int to_irq(struct gpio_chip *gc, unsigned int offset) { return offset == 101 ? irq : -EINVAL; }
+static int get(struct gpio_chip *gc, unsigned int offset) { return offset == 119 ? !READ_ONCE(second_low) : !READ_ONCE(low); }
+static int to_irq(struct gpio_chip *gc, unsigned int offset) { return offset == 101 ? irq : offset == 119 && second_port ? irq + 1 : -EINVAL; }
 static void irq_noop(struct irq_data *data) { }
 static int irq_type(struct irq_data *data, unsigned int type) { return 0; }
 static struct irq_chip chip = { .name = "np545-sim", .irq_mask = irq_noop,
@@ -161,6 +166,7 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 {
 	int ret = 0;
 	bool notify = true;
+	int event_irq;
 	mutex_lock(&lock);
 	if (sysfs_streq(buf, "ic19") || sysfs_streq(buf, "ic19-timeout") ||
 	    sysfs_streq(buf, "ic10")) {
@@ -193,11 +199,16 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; }
 	else if (sysfs_streq(buf, "v8696")) { regs[0x15] = 8696; notify = false; }
 	else ret = -EINVAL;
-	notify = notify && !cable_on_second;
-	if (!ret && notify) low = true;
+	event_irq = cable_on_second ? irq + 1 : irq;
+	if (!ret && notify) {
+		if (cable_on_second)
+			second_low = true;
+		else
+			low = true;
+	}
 	mutex_unlock(&lock);
 	if (ret) return ret;
-	if (notify) generic_handle_irq_safe(irq);
+	if (notify) generic_handle_irq_safe(event_irq);
 	return len;
 }
 static DEVICE_ATTR_WO(scenario);
@@ -307,12 +318,16 @@ static int __init sim_init(void)
 	if (IS_ERR(pdev)) { ret = PTR_ERR(pdev); goto driver; }
 	ret = sysfs_create_groups(&pdev->dev.kobj, sim_groups);
 	if (ret) goto device;
-	irq = irq_alloc_descs(-1, 1, 1, NUMA_NO_NODE);
+	irq = irq_alloc_descs(-1, 1, second_port ? 2 : 1, NUMA_NO_NODE);
 	if (irq < 0) { ret = irq; goto groups; }
 	irq_set_chip_and_handler(irq, &chip, handle_simple_irq);
 	irq_clear_status_flags(irq, IRQ_NOREQUEST | IRQ_NOPROBE);
+	if (second_port) {
+		irq_set_chip_and_handler(irq + 1, &chip, handle_simple_irq);
+		irq_clear_status_flags(irq + 1, IRQ_NOREQUEST | IRQ_NOPROBE);
+	}
 	gpio.label = "3100000.pinctrl"; gpio.parent = &pdev->dev; gpio.owner = THIS_MODULE;
-	gpio.base = -1; gpio.ngpio = 102; gpio.get_direction = direction;
+	gpio.base = -1; gpio.ngpio = second_port ? 120 : 102; gpio.get_direction = direction;
 	gpio.direction_input = input; gpio.get = get; gpio.to_irq = to_irq;
 	ret = gpiochip_add_data(&gpio, NULL);
 	if (ret) goto descriptor;
@@ -333,7 +348,7 @@ pd_out:
 gpio_out:
 	gpiochip_remove(&gpio);
 descriptor:
-	irq_free_descs(irq, 1);
+	irq_free_descs(irq, second_port ? 2 : 1);
 groups:
 	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
 device:
@@ -350,7 +365,7 @@ static void __exit sim_exit(void)
 	}
 	i2c_del_adapter(&bat_bus); i2c_del_adapter(&pd_bus);
 	of_node_put(bat_bus.dev.of_node); of_node_put(pd_bus.dev.of_node);
-	gpiochip_remove(&gpio); irq_free_descs(irq, 1);
+	gpiochip_remove(&gpio); irq_free_descs(irq, second_port ? 2 : 1);
 	sysfs_remove_groups(&pdev->dev.kobj, sim_groups);
 	platform_device_unregister(pdev);
 	platform_driver_unregister(&sim_driver);

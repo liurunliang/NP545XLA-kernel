@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Acknowledge a pending IC10 S2MM005 IRQ and measure GPIO101 rearming."""
+import argparse
 from collections import deque
 from contextlib import ExitStack
 import errno
@@ -22,12 +23,12 @@ class AckPort(Registers):
     open_flags = os.O_RDWR
     pd_regs = {**Registers.pd_regs, 0x08: 1, 0x30: 48, 0x60: 4}
 
-    def __init__(self):
-        super().__init__("ic10", 0x33)
+    def __init__(self, port="ic10"):
+        super().__init__(port, 0x33)
 
 
-def acknowledge(chip, line, seq, *, publish_detach=True):
-    level = lambda: line.get_value(PIN).value
+def acknowledge(chip, line, seq, *, publish_detach=True, pin=PIN):
+    level = lambda: line.get_value(pin).value
     # Exclude select-PDO, state-machine and consumer-switch transactions until
     # the status snapshot and its acknowledgment are complete.
     with pd_mailbox(chip):
@@ -56,7 +57,7 @@ def acknowledge(chip, line, seq, *, publish_detach=True):
         start = trace.boottime()
         detached = (idle_sink(state) and not state & (1 << 24)
                     and idle_sink(end := chip.word(0x20)) and not end & (1 << 24))
-        if detached and publish_detach:
+        if detached and publish_detach and pin == PIN:
             tmp = ACK_DETACH.with_suffix(".new")
             tmp.write_text(f"{start} {state}\n")
             tmp.replace(ACK_DETACH)
@@ -67,7 +68,7 @@ def acknowledge(chip, line, seq, *, publish_detach=True):
         while not high and time.monotonic() < until:
             time.sleep(0.0003)
             high = level()
-        trace.log("ack", seq=seq, state=state, status_hex=status.hex(), before=0,
+        trace.log("ack", seq=seq, pin=pin, state=state, status_hex=status.hex(), before=0,
                   write_start_ns=start, write_done_ns=written, after=high)
         if not high:
             # A new assertion and a stuck-low line cannot be distinguished here.
@@ -77,23 +78,39 @@ def acknowledge(chip, line, seq, *, publish_detach=True):
         return state, detached
 
 
-def claim_gpio(stack, consumer):
+def claim_gpio(stack, consumer, pin=PIN):
     for path in sorted(Path("/dev").glob("gpiochip*")):
         gpio = stack.enter_context(gpiod.Chip(str(path)))
         if gpio.get_info().label == trace.LABEL:
             break
     else:
         raise RuntimeError("Samsung TLMM not found")
-    state, owner = trace.lines()[PIN]
-    info = gpio.get_line_info(PIN)
+    state, owner = trace.lines()[pin]
+    info = gpio.get_line_info(pin)
     if (not state.startswith("in ") or "func0" not in state.split() or owner != "UNCLAIMED"
             or info.used or info.direction != Direction.INPUT):
-        raise RuntimeError(f"GPIO101 unavailable: {state} / {owner}")
+        raise RuntimeError(f"GPIO{pin} unavailable: {state} / {owner}")
     cfg = gpiod.LineSettings(direction=Direction.INPUT, bias=Bias.AS_IS,
                              edge_detection=Edge.FALLING, event_clock=Clock.MONOTONIC)
-    line = stack.enter_context(gpio.request_lines({PIN: cfg}, consumer=consumer,
+    line = stack.enter_context(gpio.request_lines({pin: cfg}, consumer=consumer,
                                                   event_buffer_size=128))
     return line
+
+
+def run_ic19_once():
+    flags = Path("/proc/cmdline").read_text().split()
+    if ("np545.dualport=1" not in flags or
+            b"samsung,np545xla" not in (DT / "compatible").read_bytes().split(b"\0") or
+            Path("/sys/module/np545_charger").exists()):
+        raise RuntimeError("select the dual-port entry and stop the charger first")
+    with ExitStack() as stack:
+        chip = stack.enter_context(AckPort("ic19"))
+        line = claim_gpio(stack, "np545-ic19-ack", 119)
+        trace.log("armed", pin=119, initial=line.get_value(119).value)
+        if line.get_value(119).value and not line.wait_edge_events(timeout=30):
+            raise RuntimeError("no IC19 assertion within 30 seconds")
+        if acknowledge(chip, line, 0, publish_detach=False, pin=119) is None:
+            raise RuntimeError("IC19 acknowledge did not confirm line release")
 
 
 def run():
@@ -132,10 +149,16 @@ def run():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ic19-once", action="store_true", help="Verify one IC19 clear on GPIO119")
+    options = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, trace.stop)
     try:
-        run()
+        if options.ic19_once:
+            run_ic19_once()
+        else:
+            run()
     except (OSError, RuntimeError) as exc:
         trace.log("exit", reason=str(exc))
         raise SystemExit(1)

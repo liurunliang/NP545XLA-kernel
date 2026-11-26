@@ -19,7 +19,7 @@ install -Dm755 "$src/np545-usb-wifi-generator" "$root/$gen"
 mkdir "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<'CONTROL'
 Package: np545xla-usb-retention-wifi-sleep
-Version: 1.0-2
+Version: 1.0-4
 Architecture: all
 Maintainer: NP545XLA Linux contributors <root@localhost>
 Depends: python3, systemd, kmod
@@ -34,4 +34,4 @@ if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
 HOOK
     chmod 755 "$root/DEBIAN/$hook"
 done
-dpkg-deb --build --root-owner-group "$root" "$out/np545xla-usb-retention-wifi-sleep_1.0-2_all.deb"
+dpkg-deb --build --root-owner-group "$root" "$out/np545xla-usb-retention-wifi-sleep_1.0-4_all.deb"

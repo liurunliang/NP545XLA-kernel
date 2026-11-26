@@ -1,5 +1,76 @@
 # NP545XLA 内核充电测试手顺
 
+## 双 USB-C 独立测试项（2026-11-26）
+
+GRUB 的 `dual-port-charging` 使用 `np545.dualport=1` 和专用设备树。
+同一内核充电控制器读取 IC10、IC19 的 PD 角色并管理共享的 BQ25710。
+测试时一次连接一只充电器。可从
+`/sys/devices/platform/np545-charger/active_port` 读取 `ic10`、`ic19` 或 `none`。
+配套的状态工具同时记录 PD 合约、电池实际电流及剩余电量：
+
+```sh
+python3 /usr/lib/np545xla-sleep-maintenance/*/dualport/np545xla-kernel-charge status
+```
+
+原板级 DTS 自 `dde512d` 起为 SAR1 的 I²C 控制器 `894000.i2c` 选择
+GPIO119/120。三星固件的 I2C6 D0 配置为 0x79/0x7a（GPIO121/122），
+SAR1 的设备地址为 0x20，自身中断为 GPIO93。测试项只在原日用 DT 的副本中替换
+两根 I²C 引脚。重启后的 pinctrl 显示 121/122 归 `894000.i2c` 所有，
+119/120 已释放，119 为上拉输入。Linux 仍枚举 `samm0209`，尚无传感器驱动绑定。
+
+在原引脚配置下先独立验证了第二口开盖充电。用户用外表确认 12 V 后，
+IC19 连续 622 秒保持 12 V，120 个样本的电池实际电流均为正，电量从
+1961 增至 2472 mAh（37% 至 47%）。使用原厂引脚重启，带线开机同样选中 IC19，
+实测电池 +2827 mA。开盖拔线后进入 `waiting-input`、目标 0 mA；
+插回第二口后 GPIO119 记录到 3 个下降沿，GPIO101 中断计数维持 0，
+再次进入正常充电，外表读数 12 V、2.9 A。GPIO81 在拔线时也出现下降沿。
+开盖时的边沿与合盖时的唤醒分别验证。
+
+在这个入口先把共享 BQ25710 的充电目标读回为 0 mA，然后只向 IC19
+应答一次。GPIO119 从低变高，再拔第二口时重新出现下降沿。将同一条线换到
+IC10 后，外表为 12 V、2.8 A。连续 607 秒的 122 个样本均为 IC10、12 V，
+电池实际电流 +2735 至 +2859 mA，剩余电量从 2956 增至 3444 mAh。
+
+第二口已接电合盖约 2 分 45 秒。第一次挂起返回 `-EBUSY`，系统立即重试。
+成功进入 s2idle 后，在用户空间恢复前完成 5 个充电维护周期，全部为 12 V，
+电池实际电流依次为 +3165、+3147、+3144、+3141、+3139 mA。开盖后外表
+为 12 V、2.9 A。
+
+板级来源见 [Linux DTS](../dts/sc8180xp-samsung-np545xla.dts#L654)、
+[三星固件 I2C6 引脚](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L72766) 和
+[SAR1 资源](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L92976)。
+
+### 合盖后插入第二口
+
+GRUB 中选择 `Debian 13 - Dual USB-C wake and charging (Samsung)` 复测。
+这个独立入口同时启用 GPIO101（IC10）和 GPIO119（IC19），只接受能够唯一归因到
+充电器的唤醒。电池供电时等待 GPIO，协商成功后由 RTC 每 30 秒执行充电维护。
+可用下列命令核对当前入口及其配套工具：
+
+```sh
+grep -ow 'np545.dualwake=1' /proc/cmdline
+image=$(sed -n 's/.*BOOT_IMAGE=[^ ]*\/Image-\([0-9a-f]*\) .*/\1/p' /proc/cmdline)
+python3 "/usr/lib/np545xla-sleep-maintenance/$image/dualwake/np545xla-kernel-charge" status
+grep -E 'np545-charge|np545-ic19' /proc/interrupts
+```
+
+本机在开盖拔掉 IC10 后报告 `waiting-input`、`target_mA=0`，两根 IRQ 线均为高。
+合盖进入 s2idle 后，内核记录 `GPIO101/GPIO119 armed`。插入第二口触发
+`GPIO119 charging-normal input=12000 mV`。协商刚完成时电池仍为 −391 mA，
+随后六个维护周期依次为 +3072、+3058、+3051、+3046、+3042、+3039 mA。
+用户在开盖前读到 12 V、2.9 A，六个周期后才出现 `Restarting tasks`。
+开盖回到同一次启动，Wi-Fi 恢复，第二口继续充电。此次开盖时已累计 3 次
+未完成的挂起，最后一个错误为 `-EBUSY`，内核没有指明设备。上述六个样本均来自
+随后成功的同一次挂起。测试项为一次性选择，普通 Latest 仍为默认启动项。
+
+在下一次合盖中，先由 IC19 充电（电池 +3019 mA），拔线后内核读回目标
+0 mA、电池 −376 mA，并重新等待两个 GPIO。原口插入后，GPIO101 唤起
+12 V 协商，随后的电池实际电流为 +3026 和 +3009 mA。两次采样后才恢复
+用户进程。外表在开盖前已到 12 V，开盖后仍为 IC10 正常充电。这轮挂起前
+也有一次重试；两轮测试结束时累计成功 2 次、未完成 4 次。
+
+## 原单口测试项
+
 本轮验证 `7.0.0-6` 在电池供电合盖后识别充电器，并在桌面冻结期间完成 PD 协商。
 一次性入口为 `sleep-input-attach`，启动标记为 `np545.sleepattach=1`。原 USB retention
 入口继续使用已验证的 `7.0.0-5` 模块。现场测试使用同一条 12 V 充电线、同一端口和 USB 根盘。

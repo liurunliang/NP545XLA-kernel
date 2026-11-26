@@ -68,7 +68,7 @@ struct np545_charger {
 	struct i2c_client *bq, *pd[2];
 	enum pd_port port; /* All mailbox operations are serialized by lock. */
 	struct regmap *map;
-	struct gpio_desc *gpio;
+	struct gpio_desc *gpio[2];
 	struct power_supply *battery, *supply;
 	struct nc_controller core;
 	bool suspended, removing;
@@ -82,14 +82,18 @@ struct np545_charger {
 	struct s2idle_maintenance_ops maintenance_ops;
 	unsigned int maintenance_cycles;
 #endif
-	int irq;
+	int irq[2];
 	u64 irq_window;
 	unsigned int irq_count;
 };
 
 static struct gpiod_lookup_table gpio_lookup = {
 	.dev_id = "np545-charger",
-	.table = { GPIO_LOOKUP("3100000.pinctrl", 101, "event", GPIO_ACTIVE_HIGH), {} },
+	.table = {
+		GPIO_LOOKUP("3100000.pinctrl", 101, "event", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 119, "ic19-event", GPIO_ACTIVE_HIGH),
+		{}
+	},
 };
 static bool writeable(struct device *dev, unsigned int reg)
 {
@@ -197,26 +201,26 @@ static int read_sample(void *context, struct nc_sample *sample)
 static int irq_level(void *context)
 {
 	struct np545_charger *c = context;
-	/* GPIO101 belongs exclusively to IC10. IC19 uses awake polling. */
-	return c->port == IC19 ? 1 : gpiod_get_value_cansleep(c->gpio);
+	/* The older single-IRQ kernel polls IC19 while awake. */
+	return c->gpio[c->port] ? gpiod_get_value_cansleep(c->gpio[c->port]) : 1;
 }
 static const struct nc_ops hardware = {
 	.bq_read = read_bq, .bq_write = write_bq, .pd_read = read_pd, .pd_write = write_pd,
 	.check_peer = check_peer, .sample = read_sample, .irq_level = irq_level, .now = clock_ms, .delay = wait_ms,
 };
 
-/* ACK GPIO101 on its owning mailbox even while IC19 supplies the board.
+/* Acknowledge each GPIO on its own mailbox.
  * Discard the detach indication for a port that does not own the session.
  */
-static int ack_ic10(struct np545_charger *c, bool *detached)
+static int ack_port(struct np545_charger *c, enum pd_port port, bool *detached)
 {
 	enum pd_port owner = c->port;
 	int ret;
 
-	c->port = IC10;
+	c->port = port;
 	ret = nc_ack(&c->core, detached);
 	c->port = owner;
-	if (owner != IC10)
+	if (owner != port)
 		*detached = false;
 	return ret;
 }
@@ -287,6 +291,7 @@ static irqreturn_t event_irq(int irq, void *data)
 	struct np545_charger *c = data;
 	bool detached = false;
 	u64 now = clock_ms(c);
+	enum pd_port port = irq == c->irq[IC19] ? IC19 : IC10;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -301,8 +306,8 @@ static irqreturn_t event_irq(int irq, void *data)
 		 * wake replayed from noirq, or a low/unreadable GPIO. This reads
 		 * the SoC GPIO only; the PD mailbox stays untouched here.
 		 */
-		if (!READ_ONCE(c->input_entered_noirq) && irq_level(c) > 0) {
-			dev_info(c->dev, "sleep input: discarded released GPIO101 edge before noirq\n");
+		if (!READ_ONCE(c->input_entered_noirq) && gpiod_get_value_cansleep(c->gpio[port]) > 0) {
+			dev_info(c->dev, "sleep input: discarded released GPIO%d edge before noirq\n", port == IC19 ? 119 : 101);
 			goto out;
 		}
 		pm_wakeup_event(c->dev, 0);
@@ -315,9 +320,9 @@ static irqreturn_t event_irq(int irq, void *data)
 		c->irq_window = now;
 		c->irq_count = 0;
 	}
-	ret = ++c->irq_count >= 64 ? -EOVERFLOW : ack_ic10(c, &detached);
-	if (ret && c->port == IC19) {
-		dev_warn_ratelimited(c->dev, "inactive IC10 interrupt failed: %d\n", ret);
+	ret = ++c->irq_count >= 64 ? -EOVERFLOW : ack_port(c, port, &detached);
+	if (ret && c->port != port) {
+		dev_warn_ratelimited(c->dev, "inactive IC%d interrupt failed: %d\n", port == IC19 ? 19 : 10, ret);
 		/* Re-evaluate both roles; the shared-input interlock still applies. */
 		awake_step(c, false);
 	} else if (ret) {
@@ -512,15 +517,34 @@ static void stop_action(void *data)
 	if (ret)
 		dev_err(c->dev, "charge stop could not be verified: %d; watchdog remains enabled\n", ret);
 }
+static void enable_input_irqs(struct np545_charger *c)
+{
+	enable_irq(c->irq[IC10]);
+	if (c->irq[IC19])
+		enable_irq(c->irq[IC19]);
+}
+
+static void disable_input_irqs(struct np545_charger *c)
+{
+	disable_irq(c->irq[IC10]);
+	if (c->irq[IC19])
+		disable_irq(c->irq[IC19]);
+}
+
 #ifdef NP545_S2IDLE_MAINTENANCE
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
 static void unwatch_input(void *data)
 {
 	struct np545_charger *c = data;
+	int port;
 
-	synchronize_irq(c->irq);
-	disable_irq(c->irq);
-	disable_irq_wake(c->irq);
+	for (port = IC10; port <= IC19; port++) {
+		if (!c->irq[port])
+			continue;
+		synchronize_irq(c->irq[port]);
+		disable_irq(c->irq[port]);
+		disable_irq_wake(c->irq[port]);
+	}
 	mutex_lock(&c->lock);
 	c->watching_input = false;
 	mutex_unlock(&c->lock);
@@ -537,10 +561,7 @@ static int watch_input(void *data)
 		return 0;
 	}
 	if (dual_port) {
-		/* This coordinator has one proven wake IRQ. Arm it only after
-		 * both inputs are offline, even after IC19 detached during RTC
-		 * maintenance. Any later GPIO101 wake must use IC10's mailbox.
-		 */
+		/* Never enter offline watch while either controller reports a sink. */
 		if (port_role(c->pd[IC10]) != NO_INPUT || port_role(c->pd[IC19]) != NO_INPUT) {
 			mutex_unlock(&c->lock);
 			return 0;
@@ -550,7 +571,12 @@ static int watch_input(void *data)
 	if (ret > 0)
 		c->port = IC10;
 	if (ret > 0) {
-		ret = enable_irq_wake(c->irq);
+		ret = enable_irq_wake(c->irq[IC10]);
+		if (!ret && c->irq[IC19]) {
+			ret = enable_irq_wake(c->irq[IC19]);
+			if (ret)
+				disable_irq_wake(c->irq[IC10]);
+		}
 		if (!ret)
 			ret = 1;
 	}
@@ -560,12 +586,14 @@ static int watch_input(void *data)
 	if (ret <= 0)
 		return ret;
 
-	enable_irq(c->irq);
+	enable_input_irqs(c);
 	/* Flush any masked falling edge from the preceding PD session before
 	 * attributing future interrupts. An unacknowledged attach holds GPIO
 	 * low and is caught by the level check across this boundary.
 	 */
-	synchronize_irq(c->irq);
+	synchronize_irq(c->irq[IC10]);
+	if (c->irq[IC19])
+		synchronize_irq(c->irq[IC19]);
 	mutex_lock(&c->lock);
 	WRITE_ONCE(c->input_entered_noirq, false);
 	c->watching_input = true;
@@ -574,29 +602,40 @@ static int watch_input(void *data)
 	 * Return to the live driver instead of sleeping over a pending input.
 	 */
 	ret = irq_level(c);
+	if (ret > 0 && c->gpio[IC19])
+		ret = gpiod_get_value_cansleep(c->gpio[IC19]);
 	if (ret <= 0) {
-		dev_info(c->dev, "sleep input: GPIO101 level %d at arm boundary\n", ret);
+		dev_info(c->dev, "sleep input: pending GPIO level %d at arm boundary\n", ret);
 		unwatch_input(c);
 		return ret < 0 ? ret : -EAGAIN;
 	}
-	dev_info(c->dev, "sleep input: GPIO101 armed, charge target zero\n");
+	dev_info(c->dev, "sleep input: %s armed, charge target zero\n",
+		 c->irq[IC19] ? "GPIO101/GPIO119" : "GPIO101");
 	return 1;
 }
 
-static bool input_attached(void *data, bool rtc_armed)
+static bool input_attached_irq(void *data, int irq, bool rtc_armed)
 {
 	struct np545_charger *c = data;
 	int ret;
 
 	mutex_lock(&c->lock);
+	c->port = irq == c->irq[IC19] ? IC19 : IC10;
 	ret = nc_sleep_attach(&c->core, rtc_armed, pm_wakeup_pending);
-	dev_info(c->dev, "sleep input: GPIO101 %s input=%d mV target=%d mA actual=%d mA error=%d stop=%d\n",
-		 nc_state_name(c->core.state), c->core.pd.mv, c->core.target,
+	dev_info(c->dev, "sleep input: GPIO%d %s input=%d mV target=%d mA actual=%d mA error=%d stop=%d\n",
+		 c->port == IC19 ? 119 : 101, nc_state_name(c->core.state), c->core.pd.mv, c->core.target,
 		 c->core.sample.current_ma, ret, c->core.stop_error);
 	if (c->core.stop_error)
 		pm_system_wakeup();
 	mutex_unlock(&c->lock);
 	return !ret;
+}
+
+static bool input_attached(void *data, bool rtc_armed)
+{
+	struct np545_charger *c = data;
+
+	return input_attached_irq(c, c->irq[IC10], rtc_armed);
 }
 
 static void release_input_wakeup(void *data)
@@ -721,8 +760,8 @@ static int probe(struct platform_device *pdev)
 	if (ret) return ret;
 	if (!device_link_add(dev, c->battery->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER))
 		return -ENOMEM;
-	c->gpio = devm_gpiod_get(dev, "event", GPIOD_IN);
-	if (IS_ERR(c->gpio)) return dev_err_probe(dev, PTR_ERR(c->gpio), "GPIO101 unavailable\n");
+	c->gpio[IC10] = devm_gpiod_get(dev, "event", GPIOD_IN);
+	if (IS_ERR(c->gpio[IC10])) return dev_err_probe(dev, PTR_ERR(c->gpio[IC10]), "GPIO101 unavailable\n");
 	c->pd[IC10] = claim(dev, "/soc@0/geniqup@ac0000/i2c@a84000", 0x33);
 	if (IS_ERR(c->pd[IC10])) return dev_err_probe(dev, PTR_ERR(c->pd[IC10]), "IC10 unavailable\n");
 	if (dual_port) {
@@ -743,13 +782,29 @@ static int probe(struct platform_device *pdev)
 	cfg.drv_data = c;
 	c->supply = devm_power_supply_register(dev, &supply_desc, &cfg);
 	if (IS_ERR(c->supply)) return PTR_ERR(c->supply);
-	c->irq = gpiod_to_irq(c->gpio);
-	if (c->irq < 0) return c->irq;
-	ret = devm_request_threaded_irq(dev, c->irq, NULL, event_irq,
+	c->irq[IC10] = gpiod_to_irq(c->gpio[IC10]);
+	if (c->irq[IC10] < 0) return c->irq[IC10];
+	ret = devm_request_threaded_irq(dev, c->irq[IC10], NULL, event_irq,
 				      IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "np545-charge", c);
 	if (ret) return ret;
+#ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
+	if (dual_port) {
+		c->gpio[IC19] = devm_gpiod_get(dev, "ic19-event", GPIOD_IN);
+		if (IS_ERR(c->gpio[IC19]))
+			return dev_err_probe(dev, PTR_ERR(c->gpio[IC19]), "GPIO119 unavailable\n");
+		c->irq[IC19] = gpiod_to_irq(c->gpio[IC19]);
+		if (c->irq[IC19] <= 0)
+			return c->irq[IC19] ?: -EINVAL;
+		ret = devm_request_threaded_irq(dev, c->irq[IC19], NULL, event_irq,
+						IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "np545-ic19", c);
+		if (ret)
+			return ret;
+	}
+#endif
 	mutex_lock(&c->lock);
-	ret = nc_ack(&c->core, &detached);
+	if (c->irq[IC19])
+		ack_port(c, IC19, &detached);
+	ret = ack_port(c, IC10, &detached);
 	if (!ret) awake_step(c, detached);
 	else { nc_stop(&c->core); c->core.fault = ret; c->core.state = NC_FAULT; }
 	mutex_unlock(&c->lock);
@@ -766,12 +821,17 @@ static int probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	c->maintenance_ops.input_dev = dev;
-	c->maintenance_ops.input_irq = c->irq;
+	c->maintenance_ops.input_irq = c->irq[IC10];
 	c->maintenance_ops.watch_input = watch_input;
 	c->maintenance_ops.unwatch_input = unwatch_input;
 	c->maintenance_ops.attached = input_attached;
 #endif
-	ret = s2idle_register_maintenance(&c->maintenance_ops);
+#ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
+	if (c->irq[IC19])
+		ret = s2idle_register_input_pair(&c->maintenance_ops, c->irq[IC19], input_attached_irq);
+	else
+#endif
+		ret = s2idle_register_maintenance(&c->maintenance_ops);
 	if (!ret) {
 		c->maintenance_registered = true;
 		ret = devm_add_action_or_reset(dev, unregister_maintenance, c);
@@ -791,7 +851,7 @@ static void remove_driver(struct platform_device *pdev)
 #ifdef NP545_S2IDLE_MAINTENANCE
 	unregister_maintenance(c);
 #endif
-	disable_irq(c->irq);
+	disable_input_irqs(c);
 	stop_action(c);
 }
 static void shutdown_driver(struct platform_device *pdev) { remove_driver(pdev); }
@@ -799,7 +859,7 @@ static int suspend_driver(struct device *dev)
 {
 	struct np545_charger *c = dev_get_drvdata(dev);
 	int ret;
-	disable_irq(c->irq);
+	disable_input_irqs(c);
 	mutex_lock(&c->lock); c->suspended = true; mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
 #ifdef NP545_S2IDLE_MAINTENANCE
@@ -822,7 +882,7 @@ static int suspend_driver(struct device *dev)
 #endif
 	if (ret) {
 		mutex_lock(&c->lock); c->suspended = false; mutex_unlock(&c->lock);
-		enable_irq(c->irq);
+		enable_input_irqs(c);
 		queue_delayed_work(system_freezable_wq, &c->work, HZ);
 	}
 	return ret;
@@ -844,12 +904,14 @@ static int resume_driver(struct device *dev)
 #else
 	nc_resume(&c->core);
 #endif
-	ret = ack_ic10(c, &detached);
-	if (ret && c->port == IC10) { c->core.fault = ret; c->core.state = NC_FAULT; }
+	if (dual_port && (c->port == IC19 || c->irq[IC19]))
+		ack_port(c, c->port == IC19 ? IC10 : IC19, &detached);
+	ret = ack_port(c, c->port, &detached);
+	if (ret) { c->core.fault = ret; c->core.state = NC_FAULT; }
 	else if (!ret && detached) awake_step(c, true);
 	c->suspended = false;
 	mutex_unlock(&c->lock);
-	enable_irq(c->irq);
+	enable_input_irqs(c);
 	queue_delayed_work(system_freezable_wq, &c->work, 0);
 	return 0;
 }
