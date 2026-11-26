@@ -82,7 +82,7 @@ static int level(void *ctx)
 }
 static u64 now(void *ctx) { return ((struct fake *)ctx)->now; }
 static void delay(void *ctx,unsigned int ms) { ((struct fake *)ctx)->now+=ms; }
-static const struct nc_ops ops={br,bw,pr,pw,ss,level,now,delay};
+static const struct nc_ops ops={br,bw,pr,pw,ss,level,now,delay,NULL};
 static void setup(struct fake *f,struct nc_controller *c,int mv)
 {
 	memset(f,0,sizeof(*f));f->now=100000;f->fail_reg=f->fail_write=-1;f->pd_mv=mv;

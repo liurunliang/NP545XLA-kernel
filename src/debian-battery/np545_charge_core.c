@@ -178,6 +178,8 @@ static int link_failure(struct nc_controller *c, const char *check,
 static int same_pd(struct nc_controller *c, int mv)
 {
 	struct nc_pd pd;
+	if (c->ops->check_peer)
+		TRY(c->ops->check_peer(c->ctx));
 	TRY(nc_read_pd(c, &pd));
 	return pd.ready && pd.mv == mv && pd.pdo == c->pd.pdo &&
 		pd.wanted_index == c->pd.wanted_index ? 0 :
@@ -311,7 +313,7 @@ static int detached(struct nc_controller *c)
  * unattached source role. Prove offline from live BQ/SBS observations instead
  * of retaining a cached online bit. This never clears a latched fault.
  */
-static int idle_input(struct nc_controller *c)
+int nc_idle_input(struct nc_controller *c)
 {
 	int ac;
 	c->valid = false;
@@ -330,6 +332,17 @@ static int idle_input(struct nc_controller *c)
 	c->stamp = c->ops->now(c->ctx);
 	c->valid = true;
 	return 0;
+}
+int nc_release_input(struct nc_controller *c)
+{
+	int ret;
+
+	ret = nc_idle_input(c);
+	if (ret || !c->valid || c->sample.current_ma >= 0) {
+		c->valid = false;
+		return ret ? ret : -EAGAIN;
+	}
+	return detached(c);
 }
 static bool quiet_pd(int ret)
 {
@@ -352,7 +365,7 @@ static int sleep_offline(struct nc_controller *c, int pd_error)
 
 	if (!c->sleeping || !c->adopted || c->fault || !quiet_pd(pd_error))
 		return pd_error;
-	ret = idle_input(c);
+	ret = nc_idle_input(c);
 	if (ret)
 		return ret;
 	if (!c->valid || c->sample.current_ma >= 0)
@@ -379,7 +392,7 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		return sleep_offline(c, ret);
 	if (!c->adopted && !c->deadline &&
 	    (quiet_pd(ret) || unattached_source(ret, &pd)))
-		return idle_input(c);
+		return nc_idle_input(c);
 	TRY(ret);
 	if (!pd.ready) {
 		TRY(nc_stop(c)); c->valid = false;
@@ -426,6 +439,13 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 	if (!ac || !sw) {
 		if (now < c->settle_until) { c->state = NC_SETTLING; return 0; }
 		return link_failure(c, "input-path", &pd, ac, sw);
+	}
+	if (c->verify_input_only) {
+		TRY(nc_stop(c));
+		c->valid = true;
+		c->state = NC_SETTLING;
+		c->stamp = now;
+		return 0;
 	}
 	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
 			   c->voltage_ceiling, &voltage, &state);
@@ -505,7 +525,7 @@ int nc_sleep_input_idle(struct nc_controller *c)
 	 * the next GPIO watch. Re-read the allowed offline configuration,
 	 * AC twice and the pack, just as the awake idle path does.
 	 */
-	TRY(idle_input(c));
+	TRY(nc_idle_input(c));
 	return c->valid && !c->target && c->sample.current_ma < 0;
 }
 

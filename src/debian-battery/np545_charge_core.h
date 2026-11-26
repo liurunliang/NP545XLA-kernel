@@ -61,6 +61,7 @@ struct nc_ops {
 	int (*irq_level)(void *);
 	u64 (*now)(void *);
 	void (*delay)(void *, unsigned int); /* milliseconds */
+	int (*check_peer)(void *); /* Optional board-specific shared input interlock. */
 };
 struct nc_controller {
 	const struct nc_ops *ops;
@@ -73,6 +74,7 @@ struct nc_controller {
 	int limit, target, voltage, input_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
+	bool verify_input_only; /* Bring-up: permit PD and path verification at zero pack current. */
 	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping;
 	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
 };
@@ -85,6 +87,8 @@ int nc_read_pd(struct nc_controller *c, struct nc_pd *pd);
 int nc_ack(struct nc_controller *c, bool *detached);
 int nc_init(struct nc_controller *c, const struct nc_ops *ops, void *ctx);
 int nc_step(struct nc_controller *c, bool detached);
+int nc_idle_input(struct nc_controller *c);
+int nc_release_input(struct nc_controller *c);
 int nc_stop(struct nc_controller *c);
 /* Called with the same controller lock, only while all I2C buses are available.
  * The PM coordinator must schedule a wake within NC_SLEEP_INTERVAL_MS.

@@ -34,7 +34,7 @@ def read(path):
 
 
 def snapshot():
-    return dict(utc=dt.datetime.now(dt.timezone.utc).isoformat(),
+    row = dict(utc=dt.datetime.now(dt.timezone.utc).isoformat(),
         boot_id=read(Path('/proc/sys/kernel/random/boot_id')),
         boottime=time.clock_gettime(time.CLOCK_BOOTTIME),
         control=read(BOARD / 'control_state'),
@@ -43,6 +43,15 @@ def snapshot():
             'constant_charge_voltage', 'charge_control_start_threshold', 'charge_control_end_threshold')},
         battery={p: read(BATTERY / p) for p in ('status', 'capacity', 'current_now', 'voltage_now',
             'temp', 'charge_now', 'charge_full')})
+
+    # Older installed modules expose only IC10.
+    port = BOARD / 'active_port'
+    if port.exists():
+        row['active_port'] = read(port)
+    else:
+        online = row['input']['online']
+        row['active_port'] = {0: 'none', 1: 'ic10'}.get(online) if isinstance(online, int) else None
+    return row
 
 
 def start():

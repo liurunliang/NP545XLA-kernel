@@ -23,7 +23,11 @@ module_param(sleep_zero_writes, uint, 0444);
 static bool sleep_active;
 static DEFINE_MUTEX(lock);
 static struct platform_device *pdev;
-static struct i2c_adapter pd_bus, bat_bus;
+static struct i2c_adapter pd_bus, second_bus, bat_bus;
+static bool second_port;
+module_param(second_port, bool, 0444);
+static bool cable_on_second, both_sinks, no_contract;
+static unsigned int wrong_port_writes, inactive_reads;
 static struct gpio_chip gpio;
 static int irq, mv = 15000, soc = 90, temp = 290, volts = 8400, flags = 0x80;
 static bool offer12 = true, low, fail_charge, pd_quiet, source_unattached;
@@ -59,9 +63,29 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 	u8 *data;
 	unsigned int reg, value, index;
 	int ret = count;
-	bool is_pd = adap == &pd_bus;
+	bool is_pd = adap == &pd_bus || adap == &second_bus;
+	bool inactive;
 
 	mutex_lock(&lock);
+	inactive = is_pd && ((adap == &second_bus) != cable_on_second);
+	if (inactive) {
+		if (count == 2 && msgs[0].addr == 0x33 && msgs[0].len == 2 &&
+		    msgs[0].buf[0] == 0 && msgs[0].buf[1] == 0x20 &&
+		    (msgs[1].flags & I2C_M_RD) && msgs[1].len == 4) {
+			/* Idle CC discovery alternates between low power NACK
+			 * and a readable source state on the physical board. */
+			if (!both_sinks && (++inactive_reads & 1))
+				ret = -ENXIO;
+			else
+				put(msgs[1].buf, both_sinks ? 0x01000015 : 0x03000000);
+		} else {
+			if (count == 1)
+				wrong_port_writes++;
+			ret = -ENXIO;
+		}
+		mutex_unlock(&lock);
+		return ret;
+	}
 	if (is_pd && pd_quiet) {
 		mutex_unlock(&lock);
 		return -ENXIO;
@@ -99,7 +123,10 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 				switch (data[3]) {
 				case 0x92: break;
 				case 3: selected = data[4]; selections++; break;
-				case 2: mv = selected == 2 ? 12000 : 15000; break;
+				case 2:
+					if (!no_contract)
+						mv = selected == 2 ? 12000 : 15000;
+					break;
 				case 0x91: break;
 				default: ret = -EINVAL;
 				}
@@ -135,7 +162,16 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	int ret = 0;
 	bool notify = true;
 	mutex_lock(&lock);
-	if (sysfs_streq(buf, "detach")) { mv = 0; regs[0x20] = 0; }
+	if (sysfs_streq(buf, "ic19") || sysfs_streq(buf, "ic19-timeout") ||
+	    sysfs_streq(buf, "ic10")) {
+		cable_on_second = !sysfs_streq(buf, "ic10");
+		no_contract = sysfs_streq(buf, "ic19-timeout");
+		pd_quiet = source_unattached = both_sinks = false;
+		mv = 5000; offer12 = true; regs[0x20] = 0x8000;
+	} else if (sysfs_streq(buf, "both") || sysfs_streq(buf, "one")) {
+		both_sinks = sysfs_streq(buf, "both");
+		notify = false;
+	} else if (sysfs_streq(buf, "detach")) { mv = 0; regs[0x20] = 0; }
 	else if (sysfs_streq(buf, "quiet")) { pd_quiet = true; notify = false; }
 	else if (sysfs_streq(buf, "unattached-source")) { pd_quiet = false; source_unattached = true; notify = false; }
 	else if (sysfs_streq(buf, "12")) { pd_quiet = source_unattached = false; mv = 12000; regs[0x20] = 0x8000; }
@@ -157,6 +193,7 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; }
 	else if (sysfs_streq(buf, "v8696")) { regs[0x15] = 8696; notify = false; }
 	else ret = -EINVAL;
+	notify = notify && !cable_on_second;
 	if (!ret && notify) low = true;
 	mutex_unlock(&lock);
 	if (ret) return ret;
@@ -168,8 +205,8 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
 {
 	ssize_t len;
 	mutex_lock(&lock);
-	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u\n",
-			mv, regs[0x14], regs[0x15], regs[0x3f], regs[0x12], writes[0x12], selections);
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u wrong_port_writes=%u\n",
+			mv, regs[0x14], regs[0x15], regs[0x3f], regs[0x12], writes[0x12], selections, wrong_port_writes);
 	mutex_unlock(&lock);
 	return len;
 }
@@ -201,12 +238,16 @@ static int sim_suspend_noirq(struct device *dev)
 		if (sleep_case == 2 && sleep_early < 2 && READ_ONCE(regs[0x14]))
 			sleep_target_errors++;
 	}
+	if (second_port)
+		i2c_mark_adapter_suspended(&second_bus);
 	i2c_mark_adapter_suspended(&pd_bus);
 	i2c_mark_adapter_suspended(&bat_bus);
 	return 0;
 }
 static int sim_resume_noirq(struct device *dev)
 {
+	if (second_port)
+		i2c_mark_adapter_resumed(&second_bus);
 	i2c_mark_adapter_resumed(&pd_bus);
 	i2c_mark_adapter_resumed(&bat_bus);
 	return 0;
@@ -254,6 +295,8 @@ static int __init sim_init(void)
 	regs[0xfe] = 0x40; regs[0xff] = 0x89; regs[0x12] = 0xe70e;
 	regs[0x14] = 3776; regs[0x15] = 8760; regs[0x20] = 0x8000;
 	regs[0x3f] = regs[0x22] = 0x2e00;
+	if (second_port && sleep_case)
+		cable_on_second = true;
 	if (sleep_case == 2) {
 		mv = 12000; soc = 100; flags = 0x40e0;
 		regs[0x3f] = regs[0x22] = 0x3c00;
@@ -277,6 +320,13 @@ static int __init sim_init(void)
 	if (ret) goto gpio_out;
 	ret = add_bus(&bat_bus, "np545-fake-battery", "/soc@0/geniqup@cc0000/i2c@c88000");
 	if (ret) goto pd_out;
+	if (second_port) {
+		ret = add_bus(&second_bus, "np545-fake-ic19", "/soc@0/geniqup@cc0000/i2c@c84000");
+		if (ret) {
+			i2c_del_adapter(&bat_bus);
+			goto pd_out;
+		}
+	}
 	return 0;
 pd_out:
 	i2c_del_adapter(&pd_bus);
@@ -294,6 +344,10 @@ driver:
 }
 static void __exit sim_exit(void)
 {
+	if (second_port) {
+		i2c_del_adapter(&second_bus);
+		of_node_put(second_bus.dev.of_node);
+	}
 	i2c_del_adapter(&bat_bus); i2c_del_adapter(&pd_bus);
 	of_node_put(bat_bus.dev.of_node); of_node_put(pd_bus.dev.of_node);
 	gpiochip_remove(&gpio); irq_free_descs(irq, 1);

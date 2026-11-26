@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* NP545XLA board controller: BQ25710 + IC10 firmware mailbox + existing SBS.
- * GPIO and both I2C addresses are claimed before any hardware write.
+/* NP545XLA board controller: BQ25710 + Samsung PD mailboxes + existing SBS.
+ * GPIO and all participating I2C addresses are claimed before any hardware write.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -20,9 +20,21 @@
 #include <linux/suspend.h>
 #endif
 #include <linux/workqueue.h>
+#include <linux/unaligned.h>
 #include "np545_battery.h"
 
 static char *consumers[] = { "np545-battery" };
+/* Enabled only by the dual-port candidate loader. */
+static bool dual_port;
+module_param(dual_port, bool, 0444);
+MODULE_PARM_DESC(dual_port, "Enable IC19 on the NP545XLA dual-port trial");
+
+static bool verify_input_only;
+module_param(verify_input_only, bool, 0444);
+MODULE_PARM_DESC(verify_input_only, "Verify the PD contract and input path with zero battery charge current");
+
+enum pd_port { IC10, IC19 };
+
 static unsigned int charge_limit = 100;
 module_param(charge_limit, uint, 0444);
 MODULE_PARM_DESC(charge_limit, "Initial charge limit (80 or 100 percent); runtime changes use power_supply");
@@ -53,7 +65,8 @@ struct np545_charger {
 	struct device *dev;
 	struct mutex lock;
 	struct delayed_work work;
-	struct i2c_client *bq, *pd;
+	struct i2c_client *bq, *pd[2];
+	enum pd_port port; /* All mailbox operations are serialized by lock. */
 	struct regmap *map;
 	struct gpio_desc *gpio;
 	struct power_supply *battery, *supply;
@@ -107,21 +120,73 @@ static int write_bq(void *context, u8 reg, u16 value)
 	struct np545_charger *c = context;
 	return regmap_write(c->map, reg, value);
 }
+static int read_port(struct i2c_client *pd, u16 reg, u8 *data, unsigned int len)
+{
+	u8 address[] = {reg >> 8, reg};
+	struct i2c_msg messages[] = {
+		{.addr = pd->addr, .len = 2, .buf = address},
+		{.addr = pd->addr, .flags = I2C_M_RD, .len = len, .buf = data},
+	};
+	int ret = i2c_transfer(pd->adapter, messages, 2);
+	return ret == 2 ? 0 : ret < 0 ? ret : -EIO;
+}
+enum port_role { NO_INPUT, SINK_INPUT };
+
+static int read_role(struct i2c_client *pd, u32 *state)
+{
+	u8 data[4];
+	int ret = read_port(pd, 0x20, data, sizeof(data));
+
+	/* A sleeping port may NACK one sample and answer the next. Both
+	 * observations must still agree on the absence of a sink. */
+	if (ret == -ENXIO || ret == -EREMOTEIO)
+		return NO_INPUT;
+	if (ret)
+		return ret;
+	*state = get_unaligned_le32(data);
+	if (*state & GENMASK(31, 29))
+		return -EPROTO;
+	if (*state & BIT(25))
+		return NO_INPUT;
+	if (*state & BIT(24))
+		return SINK_INPUT;
+	return (*state & 0xff) ? -EAGAIN : NO_INPUT;
+}
+
+static int port_role(struct i2c_client *pd)
+{
+	u32 a = 0, b = 0;
+	int first = read_role(pd, &a);
+	int second = read_role(pd, &b);
+
+	if (first < 0 || second < 0 || first != second) {
+		dev_warn_ratelimited(&pd->dev, "unstable role: %d/0x%08x %d/0x%08x\n",
+				     first, a, second, b);
+		return first < 0 ? first : second < 0 ? second : -EAGAIN;
+	}
+	return first;
+}
+
+static int check_peer(void *context)
+{
+	struct np545_charger *c = context;
+	int role;
+
+	if (!dual_port)
+		return 0;
+	role = port_role(c->pd[c->port == IC10 ? IC19 : IC10]);
+	return role == SINK_INPUT ? -EBUSY : role;
+}
 static int read_pd(void *context, u16 reg, u8 *data, unsigned int len)
 {
 	struct np545_charger *c = context;
-	u8 address[] = {reg >> 8, reg};
-	struct i2c_msg messages[] = {
-		{.addr = c->pd->addr, .len = 2, .buf = address},
-		{.addr = c->pd->addr, .flags = I2C_M_RD, .len = len, .buf = data},
-	};
-	int ret = i2c_transfer(c->pd->adapter, messages, 2);
-	return ret == 2 ? 0 : ret < 0 ? ret : -EIO;
+
+	return read_port(c->pd[c->port], reg, data, len);
 }
 static int write_pd(void *context, const u8 *data, unsigned int len)
 {
 	struct np545_charger *c = context;
-	int ret = i2c_master_send(c->pd, data, len);
+	int ret = i2c_master_send(c->pd[c->port], data, len);
 	return ret == len ? 0 : ret < 0 ? ret : -EIO;
 }
 static int read_sample(void *context, struct nc_sample *sample)
@@ -132,12 +197,70 @@ static int read_sample(void *context, struct nc_sample *sample)
 static int irq_level(void *context)
 {
 	struct np545_charger *c = context;
-	return gpiod_get_value_cansleep(c->gpio);
+	/* GPIO101 belongs exclusively to IC10. IC19 uses awake polling. */
+	return c->port == IC19 ? 1 : gpiod_get_value_cansleep(c->gpio);
 }
 static const struct nc_ops hardware = {
 	.bq_read = read_bq, .bq_write = write_bq, .pd_read = read_pd, .pd_write = write_pd,
-	.sample = read_sample, .irq_level = irq_level, .now = clock_ms, .delay = wait_ms,
+	.check_peer = check_peer, .sample = read_sample, .irq_level = irq_level, .now = clock_ms, .delay = wait_ms,
 };
+
+/* ACK GPIO101 on its owning mailbox even while IC19 supplies the board.
+ * Discard the detach indication for a port that does not own the session.
+ */
+static int ack_ic10(struct np545_charger *c, bool *detached)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = IC10;
+	ret = nc_ack(&c->core, detached);
+	c->port = owner;
+	if (owner != IC10)
+		*detached = false;
+	return ret;
+}
+
+/* Called under lock, with the buses awake. Only the active core owns BQ. */
+static int awake_step(struct np545_charger *c, bool irq_detach)
+{
+	struct nc_controller *core = &c->core;
+	enum pd_port other = c->port == IC10 ? IC19 : IC10;
+	int role, peer, ret;
+
+	if (!dual_port)
+		return nc_step(core, irq_detach);
+	role = port_role(c->pd[c->port]);
+	peer = port_role(c->pd[other]);
+	if (role < 0 || peer < 0 || (role == SINK_INPUT && peer == SINK_INPUT)) {
+		core->valid = false;
+		ret = nc_stop(core);
+		dev_warn_ratelimited(c->dev, "input unresolved: ic10=%d ic19=%d stop=%d\n",
+				     c->port == IC10 ? role : peer,
+				     c->port == IC19 ? role : peer, ret);
+		return ret ? ret : -EAGAIN;
+	}
+	if (irq_detach || role == NO_INPUT) {
+		/* Detach may precede the gauge or BQ by a sample. Wait at
+		 * zero current until the previous path is electrically gone.
+		 */
+		if (core->adopted || core->requested || core->fault ||
+		    core->deadline || core->target) {
+			ret = nc_release_input(core);
+			if (ret)
+				return ret;
+		}
+		if (role == NO_INPUT && peer == SINK_INPUT) {
+			c->port = other;
+			dev_info(c->dev, "selecting input %s\n", other == IC19 ? "ic19" : "ic10");
+		} else if (role == NO_INPUT) {
+			/* IC10 is the confirmed offline wake source. */
+			c->port = IC10;
+			return nc_idle_input(core);
+		}
+	}
+	return nc_step(core, false);
+}
 
 static void poll(struct work_struct *work)
 {
@@ -149,7 +272,7 @@ static void poll(struct work_struct *work)
 	if (c->suspended || c->removing)
 		goto out;
 	before = c->core.state;
-	ret = nc_step(&c->core, false);
+	ret = awake_step(c, false);
 	if (before != c->core.state)
 		dev_info(c->dev, "%s target=%d mA input=%d mV error=%d stop=%d\n",
 			 nc_state_name(c->core.state), c->core.target, c->core.pd.mv,
@@ -192,15 +315,19 @@ static irqreturn_t event_irq(int irq, void *data)
 		c->irq_window = now;
 		c->irq_count = 0;
 	}
-	ret = ++c->irq_count >= 64 ? -EOVERFLOW : nc_ack(&c->core, &detached);
-	if (ret) {
+	ret = ++c->irq_count >= 64 ? -EOVERFLOW : ack_ic10(c, &detached);
+	if (ret && c->port == IC19) {
+		dev_warn_ratelimited(c->dev, "inactive IC10 interrupt failed: %d\n", ret);
+		/* Re-evaluate both roles; the shared-input interlock still applies. */
+		awake_step(c, false);
+	} else if (ret) {
 		nc_stop(&c->core);
 		c->core.fault = ret;
 		c->core.state = NC_FAULT;
 		c->core.valid = false;
 		dev_err_ratelimited(c->dev, "PD interrupt failed: %d stop=%d\n", ret, c->core.stop_error);
 	} else {
-		nc_step(&c->core, detached);
+		awake_step(c, detached);
 	}
 	mod_delayed_work(system_freezable_wq, &c->work, HZ);
 	power_supply_changed(c->supply);
@@ -315,10 +442,23 @@ static ssize_t link_failure_show(struct device *dev, struct device_attribute *at
 			  f.check, f.stamp_ms, f.pd_state, f.expected_mv, f.observed_mv,
 			  f.ac_present, f.switches, f.battery_ma);
 }
+static ssize_t active_port_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+	const char *port = "none";
+
+	mutex_lock(&c->lock);
+	if (c->core.adopted && c->core.valid && !c->suspended &&
+	    clock_ms(c) - c->core.stamp <= 3000)
+		port = c->port == IC19 ? "ic19" : "ic10";
+	mutex_unlock(&c->lock);
+	return sysfs_emit(buf, "%s\n", port);
+}
+static DEVICE_ATTR_RO(active_port);
 static DEVICE_ATTR_RO(link_failure);
 static DEVICE_ATTR_RO(pd_observation);
 static DEVICE_ATTR_RO(control_state);
-static struct attribute *attributes_attrs[] = { &dev_attr_control_state.attr, &dev_attr_pd_observation.attr, &dev_attr_link_failure.attr, NULL };
+static struct attribute *attributes_attrs[] = { &dev_attr_active_port.attr, &dev_attr_control_state.attr, &dev_attr_pd_observation.attr, &dev_attr_link_failure.attr, NULL };
 ATTRIBUTE_GROUPS(attributes);
 
 static void release_client(void *client) { i2c_unregister_device(client); }
@@ -396,7 +536,19 @@ static int watch_input(void *data)
 		mutex_unlock(&c->lock);
 		return 0;
 	}
+	if (dual_port) {
+		/* This coordinator has one proven wake IRQ. Arm it only after
+		 * both inputs are offline, even after IC19 detached during RTC
+		 * maintenance. Any later GPIO101 wake must use IC10's mailbox.
+		 */
+		if (port_role(c->pd[IC10]) != NO_INPUT || port_role(c->pd[IC19]) != NO_INPUT) {
+			mutex_unlock(&c->lock);
+			return 0;
+		}
+	}
 	ret = nc_sleep_input_idle(&c->core);
+	if (ret > 0)
+		c->port = IC10;
 	if (ret > 0) {
 		ret = enable_irq_wake(c->irq);
 		if (!ret)
@@ -571,8 +723,13 @@ static int probe(struct platform_device *pdev)
 		return -ENOMEM;
 	c->gpio = devm_gpiod_get(dev, "event", GPIOD_IN);
 	if (IS_ERR(c->gpio)) return dev_err_probe(dev, PTR_ERR(c->gpio), "GPIO101 unavailable\n");
-	c->pd = claim(dev, "/soc@0/geniqup@ac0000/i2c@a84000", 0x33);
-	if (IS_ERR(c->pd)) return dev_err_probe(dev, PTR_ERR(c->pd), "IC10 unavailable\n");
+	c->pd[IC10] = claim(dev, "/soc@0/geniqup@ac0000/i2c@a84000", 0x33);
+	if (IS_ERR(c->pd[IC10])) return dev_err_probe(dev, PTR_ERR(c->pd[IC10]), "IC10 unavailable\n");
+	if (dual_port) {
+		c->pd[IC19] = claim(dev, "/soc@0/geniqup@cc0000/i2c@c84000", 0x33);
+		if (IS_ERR(c->pd[IC19]))
+			return dev_err_probe(dev, PTR_ERR(c->pd[IC19]), "IC19 unavailable\n");
+	}
 	c->bq = claim(dev, "/soc@0/geniqup@cc0000/i2c@c88000", 0x09);
 	if (IS_ERR(c->bq)) return dev_err_probe(dev, PTR_ERR(c->bq), "IC20 charger unavailable\n");
 	c->map = devm_regmap_init_i2c(c->bq, &map_config);
@@ -580,6 +737,7 @@ static int probe(struct platform_device *pdev)
 	ret = nc_init(&c->core, &hardware, c);
 	if (ret) { nc_stop(&c->core); return dev_err_probe(dev, ret, "BQ handoff failed\n"); }
 	c->core.limit = charge_limit;
+	c->core.verify_input_only = verify_input_only;
 	ret = devm_add_action_or_reset(dev, stop_action, c);
 	if (ret) return ret;
 	cfg.drv_data = c;
@@ -592,7 +750,7 @@ static int probe(struct platform_device *pdev)
 	if (ret) return ret;
 	mutex_lock(&c->lock);
 	ret = nc_ack(&c->core, &detached);
-	if (!ret) nc_step(&c->core, detached);
+	if (!ret) awake_step(c, detached);
 	else { nc_stop(&c->core); c->core.fault = ret; c->core.state = NC_FAULT; }
 	mutex_unlock(&c->lock);
 #ifdef NP545_S2IDLE_MAINTENANCE
@@ -686,9 +844,9 @@ static int resume_driver(struct device *dev)
 #else
 	nc_resume(&c->core);
 #endif
-	ret = nc_ack(&c->core, &detached);
-	if (ret) { c->core.fault = ret; c->core.state = NC_FAULT; }
-	else if (detached) nc_step(&c->core, true);
+	ret = ack_ic10(c, &detached);
+	if (ret && c->port == IC10) { c->core.fault = ret; c->core.state = NC_FAULT; }
+	else if (!ret && detached) awake_step(c, true);
 	c->suspended = false;
 	mutex_unlock(&c->lock);
 	enable_irq(c->irq);

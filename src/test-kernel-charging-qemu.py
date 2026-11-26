@@ -136,6 +136,49 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
+DUAL_CASES = r"""
+wait_value "$c/active_port" ic10
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo ic19 > "$s/scenario"
+wait_value "$p/voltage_max" 12000000
+wait_value "$p/constant_charge_current" 3776000
+wait_value "$c/active_port" ic19
+echo both > "$s/scenario"
+wait_value "$c/active_port" none
+grep -q 'target=0 ' "$s/registers" || fail dual_inputs
+echo one > "$s/scenario"
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo ic19-timeout > "$s/scenario"
+sleep 13
+grep -q '^fault-latched' "$c/control_state" || fail pd_timeout
+grep -q 'target=0 ' "$s/registers" || fail timeout_current
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo ic10 > "$s/scenario"
+wait_value "$p/voltage_max" 12000000
+wait_value "$c/active_port" ic10
+grep -q 'wrong_port_writes=0' "$s/registers" || fail wrong_mailbox
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+rmmod np545_charger
+echo ic19 > "$s/scenario"
+insmod /np545_charger.ko dual_port=1 verify_input_only=1
+wait_value "$c/active_port" ic19
+wait_value "$p/voltage_max" 12000000
+wait_value "$p/constant_charge_current" 0
+rmmod np545_charger
+insmod /np545_charger.ko dual_port=1
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo ic10 > "$s/scenario"
+wait_value "$c/active_port" ic10
+echo NC_DUAL_PORT_PASS
+"""
+
 SLEEP_INIT = r'''#!/bin/sh
 export PATH=/bin
 /bin/busybox --install -s /bin
@@ -296,6 +339,7 @@ def main():
     for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--qemu',default='qemu-system-aarch64')
     p.add_argument('--sleep-case',type=int,choices=(1,2,3,4,5,6,7))
+    p.add_argument('--dual-port', action='store_true', help='Exercise the opt-in IC19 bus and shared charger')
     p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
     p.add_argument('--reset-at-second-entry', action='store_true')
     a=p.parse_args()
@@ -312,6 +356,13 @@ def main():
                                       'echo NC_RESET_WINDOW\necho mem > /sys/power/state',1)
     if a.no_pm:
         cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
+    if a.dual_port:
+        cpio.INIT = cpio.INIT.replace('insmod /np545_charger.ko', 'insmod /np545_charger.ko dual_port=1')
+        cpio.INIT = cpio.INIT.replace('insmod /np545_charge_sim.ko', 'insmod /np545_charge_sim.ko second_port=1')
+        if a.sleep_case:
+            cpio.INIT = cpio.INIT.replace('r=/sys/class/rtc/rtc0', 'test "$(cat "$c/active_port")" = ic19 || fail wrong_sleep_port\nr=/sys/class/rtc/rtc0')
+        else:
+            cpio.INIT = cpio.INIT.replace('echo precharge >', DUAL_CASES + '\necho precharge >', 1)
     ramdisk=a.output.resolve()/'test.cpio';ramdisk.write_bytes(cpio.archive(files))
     dtb=a.output.resolve()/'fake.dtb'
     base=[a.qemu,'-nodefaults','-accel','hvf','-cpu','host','-m','768','-smp','2',
@@ -321,7 +372,7 @@ def main():
         subprocess.run(['fdtput','-t',kind,str(dtb),path,prop,*map(str,values)],check=True)
     put('/','compatible','samsung,np545xla','linux,np545-charge-sim','linux,dummy-virt')
     for node in ('/soc@0','/soc@0/geniqup@ac0000','/soc@0/geniqup@ac0000/i2c@a84000',
-                 '/soc@0/geniqup@cc0000','/soc@0/geniqup@cc0000/i2c@c88000',
+                 '/soc@0/geniqup@cc0000','/soc@0/geniqup@cc0000/i2c@c84000','/soc@0/geniqup@cc0000/i2c@c88000',
                  '/soc@0/geniqup@cc0000/i2c@c88000/battery@b'):
         subprocess.run(['fdtput','-c',str(dtb),node],check=True)
     bus='/soc@0/geniqup@cc0000/i2c@c88000'
@@ -348,6 +399,9 @@ def main():
         assert code==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]
         assert not any(s in trace for s in ('NC_QEMU_FAIL','BUG:','WARNING:','Oops:')),trace[-6000:]
         result['kernel_notes_sha256']=re.search(r'NC_KERNEL_NOTES_SHA256=([a-f0-9]{64})', trace).group(1)
+        result['dual_port'] = a.dual_port
+        if a.dual_port and not a.sleep_case:
+            assert 'NC_DUAL_PORT_PASS' in trace
         result['pm_tested']=not a.no_pm
         result['sleep_case']=a.sleep_case
         if a.reset_at_second_entry:
