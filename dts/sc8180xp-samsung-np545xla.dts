@@ -651,12 +651,11 @@
 		drive-strength = <2>;
 	};
 
-	/* Legacy daily DT routing. Samsung PEP assigns I2C6 (QUP0 SE5) to
-	 * GPIO121/122. The dual-port trial applies that routing to its own
-	 * DTB and uses the released GPIO119 for the IC19 interrupt.
+	/* Samsung PEP assigns I2C6 (QUP0 SE5, SAR1) to GPIO121/122.
+	 * This releases GPIO119 for the IC19 (second USB-C PD) interrupt.
 	 */
 	i2c5_active: i2c5-active-state {
-		pins = "gpio119", "gpio120";
+		pins = "gpio121", "gpio122";
 		function = "qup5";
 		bias-pull-up;
 		drive-strength = <2>;
