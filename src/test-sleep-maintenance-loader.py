@@ -59,15 +59,15 @@ class LoaderTests(unittest.TestCase):
         loader.main(); self.assertFalse(self.calls)
 
     def test_two_installed_loaders_select_their_own_entry(self):
-        self.put('/proc/cmdline', b'np545.sleepcheck=1')
+        self.put('/proc/cmdline', b'np545.sleepusb=1')
         loader.main()
         self.assertFalse(self.calls)
-        self.meta['marker'] = 'np545.sleepcheck=1'
+        self.meta['marker'] = 'np545.sleepusb=1'
         (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
         self.put('/proc/cmdline', b'np545.sleepcharge=1')
         loader.main()
         self.assertFalse(self.calls)
-        self.put('/proc/cmdline', b'np545.sleepcheck=1')
+        self.put('/proc/cmdline', b'np545.sleepusb=1')
         loader.main()
         self.assertEqual(len(self.calls), 3)
 
@@ -113,16 +113,6 @@ class LoaderTests(unittest.TestCase):
         (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
         loader.main()
         self.assertIn('dual_port=1', self.calls[-1])
-
-    def test_pcie_candidate_isolated_from_usb_candidate(self):
-        self.meta['marker'] = 'np545.sleeppcie=1'
-        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
-        self.put('/proc/cmdline', b'np545.sleepusb=1')
-        loader.main()
-        self.assertFalse(self.calls)
-        self.put('/proc/cmdline', b'np545.sleeppcie=1')
-        loader.main()
-        self.assertEqual(len(self.calls), 3)
 
     def test_load_order_limit_and_idempotence(self):
         loader.main(); self.assertEqual(len(self.calls), 3)

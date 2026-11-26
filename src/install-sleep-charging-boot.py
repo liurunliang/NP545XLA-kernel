@@ -41,8 +41,7 @@ def main():
     assert re.fullmatch(r'np545-[a-z]+\.env',env_name)
     assert re.fullmatch(r'np545_[a-z]+_once',env_key)
     runtime=meta.get('runtime_files',{})
-    checkpoint=meta.get('marker')=='np545.sleepcheck=1'
-    dropin='96-sleep-checkpoints.conf' if checkpoint else '95-sleep-maintenance.conf'
+    dropin='95-sleep-maintenance.conf'
     usb_retention=meta.get('marker')=='np545.sleepusb=1'
     if usb_retention: dropin='97-sleep-usb-retention.conf'
     attach = meta.get('marker') == 'np545.sleepattach=1'
@@ -50,8 +49,6 @@ def main():
     dual_wake = meta.get('marker') == 'np545.dualwake=1'
     dual = dual_wake or meta.get('marker') == 'np545.dualport=1'
     if dual: dropin='99-dual-input-wake.conf' if dual_wake else '99-dual-port-charging.conf'
-    pcie_retention=meta.get('marker')=='np545.sleeppcie=1'
-    if pcie_retention: dropin='98-sleep-pcie-retention.conf'
     for source,target in runtime.items():
         runtime_root = '/usr/lib/np545xla-sleep-maintenance/'+meta['image']+('/dualwake/' if dual_wake else '/dualport/' if dual else '/')
         assert target.startswith(runtime_root) or target=='/etc/systemd/system/np545-kernel-charge.service.d/'+dropin
@@ -80,7 +77,7 @@ def main():
     assert command('uname','-r')=='7.0.0'
     assert Path('/sys/class/dmi/id/product_name').read_text().strip()=='Galaxy Book Go 5G'
     allowed_notes={meta['before_kernel_notes_sha256']}
-    if (checkpoint or usb_retention or pcie_retention or attach or dual) and a.action=='arm':
+    if (usb_retention or attach or dual) and a.action=='arm':
         allowed_notes.add(meta['kernel_notes_sha256'])
     assert digest(Path('/sys/kernel/notes')) in allowed_notes
     assert command('findmnt','-no','UUID','/')=='aeb13805-ba45-4385-8a98-067b839ca579'

@@ -2,7 +2,7 @@
 # Isolated M1 kernel: accepted board fixes + RTC alarm support, no wall-clock writes.
 set -euo pipefail
 export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
-[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --checkpoints || $4 == --sleep-attach || $4 == --dual-input || $4 == --usb-retention || $4 == --pcie-retention ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--checkpoints|--usb-retention|--sleep-attach|--dual-input|--pcie-retention]" >&2; exit 2; }
+[[ ( $# == 3 || ( $# == 4 && ( $4 == --maintenance || $4 == --sleep-attach || $4 == --dual-input || $4 == --usb-retention ) ) ) && ! -e $3 ]] || { echo "Usage: $0 LINUX_SOURCE BASE_BUILD NEW_OUTPUT [--maintenance|--usb-retention|--sleep-attach|--dual-input]" >&2; exit 2; }
 maintenance=${4:-}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath "$1")
@@ -32,29 +32,16 @@ fi
 if [[ $maintenance == --dual-input ]]; then
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-dual-input-wake.patch"
 fi
-if [[ $maintenance == --sleep-attach || $maintenance == --dual-input || $maintenance == --usb-retention || $maintenance == --pcie-retention ]]; then
+if [[ $maintenance == --sleep-attach || $maintenance == --dual-input || $maintenance == --usb-retention ]]; then
     extra=drivers/clk/qcom/gcc-sc8180x.c
     mkdir -p "$out/overlay/$(dirname "$extra")"
     cp "$src/$extra" "$out/overlay/$extra"
     sha256sum "$src/$extra" >> "$out/baseline.sha256"
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-sc8180x-usb-retention.patch"
-    if [[ $maintenance == --pcie-retention ]]; then
-        patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-sc8180x-pcie-retention.patch"
-    fi
-fi
-if [[ $maintenance == --checkpoints ]]; then
-    extra=kernel/printk/printk.c
-    mkdir -p "$out/overlay/$(dirname "$extra")"
-    cp "$src/$extra" "$out/overlay/$extra"
-    sha256sum "$src/$extra" >> "$out/baseline.sha256"
-    patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-np545-sleep-checkpoints.patch"
 fi
 cp -a --reflink=auto "$base/." "$out/obj/"
 "$src/scripts/config" --file "$out/obj/.config" --enable PM_DEBUG --disable PM_ADVANCED_DEBUG \
     --disable PM_TEST_SUSPEND --disable DPM_WATCHDOG --disable RTC_HCTOSYS --disable RTC_SYSTOHC
-if [[ $maintenance == --checkpoints ]]; then
-    "$src/scripts/config" --file "$out/obj/.config" -e PSTORE_CONSOLE -e PSTORE_RAM
-fi
 header="$base/include/generated"
 export KBUILD_BUILD_USER=$(sed -n 's/^#define LINUX_COMPILE_BY[[:space:]]*"\(.*\)"/\1/p' "$header/compile.h")
 export KBUILD_BUILD_HOST=$(sed -n 's/^#define LINUX_COMPILE_HOST[[:space:]]*"\(.*\)"/\1/p' "$header/compile.h")
@@ -89,8 +76,6 @@ def config(p):
 a,b=config(base/'.config'),config(trial/'.config')
 delta={k:[a.get(k,'n'),b.get(k,'n')] for k in sorted(a.keys()|b.keys()) if a.get(k,'n')!=b.get(k,'n')}
 expected={'CONFIG_PM_DEBUG':['n','y'],'CONFIG_PM_SLEEP_DEBUG':['n','y'],'CONFIG_RTC_HCTOSYS':['y','n'],'CONFIG_RTC_HCTOSYS_DEVICE':['"rtc0"','n'],'CONFIG_RTC_SYSTOHC':['y','n'],'CONFIG_RTC_SYSTOHC_DEVICE':['"rtc0"','n']}
-if sys.argv[3]=='--checkpoints':
-    expected.update(CONFIG_PSTORE_CONSOLE=['n','y'], CONFIG_PSTORE_RAM=['m','y'], CONFIG_REED_SOLOMON=['m','y'])
 assert delta==expected,delta
 (out/'config-delta.json').write_text(json.dumps(delta,indent=2)+'\n')
 for name in ('utsrelease.h','utsversion.h'):

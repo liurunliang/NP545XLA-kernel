@@ -66,7 +66,7 @@ class HookTests(unittest.TestCase):
             self.assertIsNone(wifi.load_state(self.host))
 
     def test_latest_and_other_entries(self):
-        for arg in ('quiet', 'np545.sleeppcie=1', 'np545.sleepusb=10', 'np545.sleepcheck=1'):
+        for arg in ('quiet', 'np545.sleepcharge=1', 'np545.sleepusb=10', 'np545.sleepcharge_rtc=1'):
             self.put('/proc/cmdline', arg.encode())
             wifi.pre(self.host)
             self.assertTrue(self.driver.is_symlink())

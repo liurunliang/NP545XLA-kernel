@@ -268,72 +268,6 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
-# Reset the guest from outside its suspended devices. The next boot must
-# recover the first cycle and second entry from the old RAM console.
-CHECKPOINT_ARGS = ('reserve_mem=1M:32M:np545pm ramoops.mem_name=np545pm '
-                   'ramoops.console_size=0x80000 ramoops.record_size=0x20000 '
-                   'ramoops.pmsg_size=0 ramoops.ftrace_size=0 pstore.backend=ramoops')
-
-CHECKPOINT_INIT = r'''mkdir -p /sys/fs/pstore
-mount -t pstore pstore /sys/fs/pstore
-boot_id=$(cat /proc/sys/kernel/random/boot_id)
-if [ -r /sys/fs/pstore/console-ramoops-0 ]; then
-    echo "NC_RECOVERY_BOOT=$boot_id"
-    echo NC_OLD_CONSOLE_BEGIN
-    cat /sys/fs/pstore/console-ramoops-0
-    echo NC_OLD_CONSOLE_END
-    echo NC_QEMU_PASS
-    trap - EXIT
-    poweroff -f
-    while :; do sleep 1; done
-fi
-grep -q ramoops /proc/consoles || fail missing_ram_console
-echo "<5>np545-pm-test origin=$boot_id" > /dev/kmsg
-echo "NC_ORIGINAL_BOOT=$boot_id"
-'''
-
-
-def reset_guest(command, serial, log):
-    command.remove('-no-reboot')
-    command[command.index('-monitor') + 1] = 'stdio'
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT) as guest:
-        try:
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if serial.exists() and 'NC_RESET_WINDOW' in serial.read_text(errors='replace'):
-                    break
-                if guest.poll() is not None:
-                    raise RuntimeError('guest exited before suspend')
-                time.sleep(0.1)
-            else:
-                raise TimeoutError('guest did not enter the reset test')
-            time.sleep(40)
-            guest.stdin.write(b'system_reset\n')
-            guest.stdin.flush()
-            return guest.wait(timeout=75)
-        finally:
-            if guest.poll() is None:
-                guest.kill()
-
-
-def check_old_console(trace):
-    first = re.search(r'NC_ORIGINAL_BOOT=([0-9a-f-]{36})', trace)
-    second = re.search(r'NC_RECOVERY_BOOT=([0-9a-f-]{36})', trace)
-    assert first and second and first[1] != second[1], 'missing distinct boot IDs'
-    old = trace.split('NC_OLD_CONSOLE_BEGIN', 1)[1].split('NC_OLD_CONSOLE_END', 1)[0]
-    stages = ['np545-pm-test origin='+first[1], 'np545-pm prepare',
-              'np545-pm armed round=1', 'np545-pm enter round=1',
-              'np545-pm return round=1', 'np545-pm sample round=1',
-              'sleep maintenance 1: charging-normal', 'np545-pm rearm round=2',
-              'np545-pm armed round=2', 'np545-pm enter round=2']
-    tail = old
-    for stage in stages:
-        assert stage in tail, 'missing or out-of-order old RAM checkpoint: '+stage
-        tail = tail.split(stage, 1)[1]
-    assert 'np545-pm return round=2' not in old, 'reset missed the second sleep'
-    return dict(origin=first[1], recovery=second[1], recovered=stages)
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
@@ -341,19 +275,11 @@ def main():
     p.add_argument('--sleep-case',type=int,choices=(1,2,3,4,5,6,7))
     p.add_argument('--dual-port', action='store_true', help='Exercise the opt-in IC19 bus and shared charger')
     p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
-    p.add_argument('--reset-at-second-entry', action='store_true')
     a=p.parse_args()
-    if a.reset_at_second_entry and (a.sleep_case != 7 or a.no_pm):
-        p.error('reset test requires --sleep-case 7 with PM enabled')
     a.output.mkdir(parents=True,exist_ok=False)
     files={'bin/busybox':a.busybox}
     for name in ('np545_battery','np545_charge_sim','np545_charger'):files[name+'.ko']=a.modules/(name+'.ko')
     cpio.INIT=SLEEP_INIT.replace('@CASE@',str(a.sleep_case)) if a.sleep_case else INIT
-    if a.reset_at_second_entry:
-        cpio.INIT = cpio.INIT.replace('case_id=7',
-                                      CHECKPOINT_INIT+'case_id=7',1)
-        cpio.INIT = cpio.INIT.replace('echo mem > /sys/power/state',
-                                      'echo NC_RESET_WINDOW\necho mem > /sys/power/state',1)
     if a.no_pm:
         cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
     if a.dual_port:
@@ -384,16 +310,11 @@ def main():
     command=[*base,'-machine','virt,acpi=off,gic-version=3','-dtb',str(dtb),
              '-serial','file:'+str(serial),'-kernel',str(a.image.resolve()),'-initrd',str(ramdisk),
              '-append',f'console=ttyAMA0,115200 rdinit=/init loglevel={loglevel} panic=1']
-    if a.reset_at_second_entry:
-        command[-1] += ' '+CHECKPOINT_ARGS
     result=dict(passed=False,physical_hardware=False,command=command,
                 sha256={n:hashlib.sha256(f.read_bytes()).hexdigest() for n,f in files.items()})
     try:
         with (a.output/'qemu.log').open('w') as log:
-            if a.reset_at_second_entry:
-                code = reset_guest(command, serial, log)
-            else:
-                code = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220).returncode
+            code = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220).returncode
         result['exit']=code
         trace=serial.read_text(errors='replace')
         assert code==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]
@@ -404,9 +325,7 @@ def main():
             assert 'NC_DUAL_PORT_PASS' in trace
         result['pm_tested']=not a.no_pm
         result['sleep_case']=a.sleep_case
-        if a.reset_at_second_entry:
-            result['checkpoint_reset'] = check_old_console(trace)
-        elif a.sleep_case:
+        if a.sleep_case:
             assert f'NC_SLEEP_CASE_PASS case={a.sleep_case}' in trace,trace[-6000:]
         if a.sleep_case == 5:
             assert 'single-cycle test: end resuming=1 cycles=1 ret=0' in trace
@@ -416,7 +335,7 @@ def main():
             assert 'single-cycle test: prepare returned 0' in trace
             assert 'single-cycle test: end resuming=1 cycles=0 ret=0' in trace
             assert 'sleep maintenance 1:' not in trace
-        if a.sleep_case == 7 and not a.reset_at_second_entry:
+        if a.sleep_case == 7:
             assert 'two-cycle test: end resuming=1 cycles=2 ret=0' in trace
             assert re.findall(r'sleep maintenance (\d+): charging-normal', trace) == ['1', '2']
         result['passed']=True
