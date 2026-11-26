@@ -105,6 +105,45 @@ wait_value "$p/online" 0
 echo 5v15 > "$s/scenario"
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/constant_charge_current" 3776000
+# M2: Dynamic Fixed PDOs (5V-only, 9V/25W + PPS skip, 12V/2A) and conservative 20V step-down/reject.
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 5v-only > "$s/scenario"
+wait_value "$p/voltage_max" 5000000
+wait_value "$p/input_current_limit" 2000000
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 9v25w > "$s/scenario"
+wait_value "$p/voltage_max" 9000000
+wait_value "$p/input_current_limit" 2750000
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 12v2a > "$s/scenario"
+wait_value "$p/voltage_max" 12000000
+wait_value "$p/input_current_limit" 2000000
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 20v-stepdown > "$s/scenario"
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/input_current_limit" 2300000
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
+echo 20v-only > "$s/scenario"
+sleep 2
+grep -q '^fault-latched' "$c/control_state" || fail twenty_v_only_fault
+grep -q 'target=0 ' "$s/registers" || fail twenty_v_only_zero
+# M1: Single-port fault unlocks cleanly on physical unplug even when PD goes quiet.
+echo detach-quiet > "$s/scenario"
+wait_value "$p/online" 0
+grep -q '^waiting-input error=0' "$c/control_state" || fail quiet_fault_unlock
+echo 15 > "$s/scenario"
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/constant_charge_current" 3776000
+grep -q 'both_switches_on=0 iin_while_charging=0' "$s/registers" || fail safety_invariants
 # Exercise actual device PM callbacks, but never enter QEMU platform sleep.
 echo devices > /sys/power/pm_test
 echo mem > /sys/power/state
@@ -138,17 +177,42 @@ while :; do sleep 1; done
 
 DUAL_CASES = r"""
 wait_value "$c/active_port" ic10
+# M1: Idle peer wake garbage (0xffff4400) and transient -EAGAIN must not stop active charge.
+echo peer-glitch > "$s/scenario"
+sleep 4
+wait_value "$c/active_port" ic10
+wait_value "$p/constant_charge_current" 3776000
+# M3: Simultaneous dual-sink tie (15V/3A vs 15V/3A) keeps active ic10 uninterrupted.
+echo peer-tie > "$s/scenario"
+sleep 5
+wait_value "$c/active_port" ic10
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/constant_charge_current" 3776000
+# M3: Stronger standby peer (12V/3A 36W > 15V/3A 34.5W) pre-negotiates with SW=0 then break-before-make switches.
+echo peer-stronger > "$s/scenario"
+wait_value "$c/active_port" ic19
+wait_value "$p/voltage_max" 12000000
+wait_value "$p/input_current_limit" 3000000
+wait_value "$p/constant_charge_current" 3776000
+grep -q 'both_switches_on=0 iin_while_charging=0' "$s/registers" || fail dual_bbm_invariants
+# M3: Unplugging active ic19 fails over seamlessly to standby ic10 (already 15V/3A).
+echo unplug-active > "$s/scenario"
+wait_value "$c/active_port" ic10
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/input_current_limit" 2300000
+wait_value "$p/constant_charge_current" 3776000
+# M3: Hardware double-switch conflict safely stops charging and disables standby switch.
+echo both-sw-on > "$s/scenario"
+sleep 3
+wait_value "$c/active_port" ic10
+wait_value "$p/constant_charge_current" 3776000
+grep -q 'sw0=1 sw1=0' "$s/registers" || fail conflict_standby_still_on
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 echo ic19 > "$s/scenario"
 wait_value "$p/voltage_max" 12000000
 wait_value "$p/constant_charge_current" 3776000
 wait_value "$c/active_port" ic19
-echo both > "$s/scenario"
-wait_value "$c/active_port" none
-grep -q 'target=0 ' "$s/registers" || fail dual_inputs
-echo one > "$s/scenario"
-wait_value "$p/constant_charge_current" 3776000
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 echo ic19-timeout > "$s/scenario"
@@ -160,7 +224,7 @@ wait_value "$p/online" 0
 echo ic10 > "$s/scenario"
 wait_value "$p/voltage_max" 12000000
 wait_value "$c/active_port" ic10
-grep -q 'wrong_port_writes=0' "$s/registers" || fail wrong_mailbox
+grep -q 'wrong_port_writes=0 both_switches_on=0 iin_while_charging=0' "$s/registers" || fail wrong_mailbox
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 rmmod np545_charger
@@ -176,6 +240,8 @@ echo detach > "$s/scenario"
 wait_value "$p/online" 0
 echo ic10 > "$s/scenario"
 wait_value "$c/active_port" ic10
+echo 15 > "$s/scenario"
+wait_value "$p/voltage_max" 15000000
 echo NC_DUAL_PORT_PASS
 """
 

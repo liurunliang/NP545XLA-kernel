@@ -12,18 +12,21 @@ struct fake {
 	int regs[256], writes[256], line, sw, pd_mv, offer12, ack, selects, enters;
 	int fail_reg, fail_write, sample_error, invalid_readback, lp, bad_state, stuck;
 	int pd_reads, nowrites_nonzero, target_before_fail, irq_reads, irq_fail_at;
-	bool no_pd, accept_pdo;
+	bool no_pd, accept_pdo, custom_pd;
+	u32 pdos[7];
+	int pdo_count, pd_index, pd_rdo_ma, selected_idx;
 	u64 now;
 	struct nc_sample sample;
 };
 static void put(u8 *p, u32 v) { p[0]=v; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
-static u32 pdo(int mv) { return (mv/50)<<10 | 300; }
+static u32 pdo_ma(int mv, int ma) { return (u32)((mv/50)<<10 | (ma/10)); }
+static u32 pdo(int mv) { return pdo_ma(mv, 3000); }
 static int br(void *ctx,u8 r) { struct fake *f=ctx; return f->fail_reg==r ? -EIO : f->regs[r]; }
 static int bw(void *ctx,u8 r,u16 v)
 {
 	struct fake *f=ctx;
 	CHECK(r==0x14 || r==0x15 || r==0x3f);
-	if (r == 0x15) CHECK(f->regs[0x14] == 0);
+	if (r == 0x15 || r == 0x3f) CHECK(f->regs[0x14] == 0);
 	f->writes[r]++;
 	if(f->fail_write==r && v) { f->target_before_fail=v; return -EIO; }
 	if(f->nowrites_nonzero) CHECK(r==0x14 && !v);
@@ -33,19 +36,32 @@ static int bw(void *ctx,u8 r,u16 v)
 }
 static int pr(void *ctx,u16 r,u8 *data,unsigned int n)
 {
-	struct fake *f=ctx; u32 state=f->pd_mv ? 0x01000015 : 0;
-	unsigned int idx;
+	struct fake *f=ctx; u32 state=(f->custom_pd ? f->pd_index : f->pd_mv) ? 0x01000015 : 0;
+	unsigned int idx, ma10;
+	int i;
 	f->pd_reads++; memset(data,0,n);
 	if(f->no_pd) return -ENXIO;
 	switch(r) {
 	case 0x20: put(data,state | f->bad_state); break;
 	case 0x60: put(data,f->lp); break;
 	case 0x260:
-		data[0]=1;data[1]=0x30;
-		put(data+4,pdo(5000));put(data+8,pdo(f->offer12 ? 12000 : 9000));put(data+12,pdo(15000));break;
+		if (f->custom_pd) {
+			data[0]=1; data[1]=(u8)(f->pdo_count << 4);
+			for (i=0; i<f->pdo_count; i++) put(data+4+4*i, f->pdos[i]);
+		} else {
+			data[0]=1;data[1]=0x30;
+			put(data+4,pdo(5000));put(data+8,pdo(f->offer12 ? 12000 : 9000));put(data+12,pdo(15000));
+		}
+		break;
 	case 0x240:
-		idx=f->pd_mv==5000?1:f->pd_mv==12000?2:3;
-		data[0]=2;data[1]=0x10;put(data+4,idx<<28|300<<10|300);break;
+		if (f->custom_pd) {
+			idx=(unsigned int)f->pd_index;
+			ma10=(unsigned int)(f->pd_rdo_ma ? f->pd_rdo_ma/10 : (int)(f->pdos[idx-1] & 1023));
+		} else {
+			idx=f->pd_mv==5000?1:f->pd_mv==12000?2:3;
+			ma10=300;
+		}
+		data[0]=2;data[1]=0x10;put(data+4,idx<<28|ma10<<10|ma10);break;
 	case 0x14:data[1]=f->sw;break;
 	case 0x30:case 8:break;
 	default:CHECK(0);
@@ -59,11 +75,22 @@ static int pw(void *ctx,const u8 *data,unsigned int n)
 	if(n==3) { CHECK(data[2]==1); f->ack++; if(!f->stuck) f->line=1; }
 	else switch(data[3]) {
 	case 0x92:CHECK(n==4);break;
-	case 0x91:CHECK(n==8 && data[4]==0 && data[6]==0 && data[7]==2);f->sw=data[5];f->regs[0x20]=0x8000;break;
-	case 3:CHECK(n==5);f->selects++;break;
+	case 0x91:
+		CHECK(n==8 && data[4]==0 && data[6]==0 &&
+		      ((data[5]==1 && data[7]==2) || (data[5]==0 && data[7]==0)));
+		f->sw=data[5];
+		f->regs[0x20]=f->sw ? 0x8000 : 0;
+		break;
+	case 3:CHECK(n==5);f->selected_idx=data[4];f->selects++;break;
 	case 2:CHECK(n==5 && data[4]==19);f->enters++;
-		if (f->accept_pdo)
-			f->pd_mv = f->offer12 ? 12000 : 15000;
+		if (f->accept_pdo) {
+			if (f->custom_pd) {
+				f->pd_index = f->selected_idx;
+				f->pd_rdo_ma = (int)(f->pdos[f->pd_index - 1] & 1023) * 10;
+			} else {
+				f->pd_mv = f->offer12 ? 12000 : 15000;
+			}
+		}
 		break;
 	default:CHECK(0);
 	}
@@ -177,7 +204,10 @@ static void run_tests(void)
 	CHECK(c.fault && !c.target && f.regs[0x14]==0 && f.target_before_fail==NC_MAX_MA);
 	setup(&f,&c,15000);f.invalid_readback=1;CHECK(step(&f,&c,0)<0);CHECK(!f.regs[0x14]);
 	setup(&f,&c,15000);CHECK(!step(&f,&c,0));f.regs[0x12]=0;CHECK(step(&f,&c,1000)<0);CHECK(!f.regs[0x14]);
-	setup(&f,&c,15000);CHECK(!step(&f,&c,0));f.pd_mv=12000;CHECK(step(&f,&c,1000)<0);CHECK(!c.target);
+	/* Awake live contract transition stops immediately, updates IIN_HOST at 0 mA, and resumes cleanly. */
+	setup(&f,&c,15000);CHECK(!step(&f,&c,0));CHECK(c.input_raw==0x2e00);
+	f.pd_mv=12000;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_SETTLING && c.input_raw==0x3c00 && c.pd.mv==12000);
+	CHECK(!step(&f,&c,1000));CHECK(c.target==NC_MAX_MA && c.pd.mv==12000);
 	setup(&f,&c,15000);CHECK(!step(&f,&c,0));f.bad_state=0x02000000;CHECK(step(&f,&c,1000)<0);CHECK(!c.target);
 	setup(&f,&c,15000);f.sample.duration_ms=3001;CHECK(step(&f,&c,0)<0);CHECK(!c.target);
 	setup(&f,&c,15000);f.regs[0x20]=0x8080;CHECK(step(&f,&c,0)<0);CHECK(!c.target);
@@ -201,7 +231,16 @@ static void run_tests(void)
 	}
 	setup(&f,&c,15000);CHECK(!step(&f,&c,0));f.no_pd=true;
 	CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.target);
-	f.regs[0x20]=0;f.sample.current_ma=-800;CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.valid);
+	/* Missing PD alone must not clear a latched fault while AC is present or pack is not discharging. */
+	f.sample.current_ma=-800;CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.valid);
+	f.regs[0x20]=0;f.sample.current_ma=0;CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.valid);
+	/* Proven physical unplug (quiet PD + AC=0 twice + fresh discharging pack) clears single-port fault. */
+	f.sample.current_ma=-800;CHECK(!step(&f,&c,1000));CHECK(!c.fault && c.valid && c.state==NC_WAIT_INPUT);
+	/* Same unlock when unplug leaves S2MM005 in unattached-source state. */
+	setup(&f,&c,15000);CHECK(!step(&f,&c,0));f.regs[0x20]=0x8080;
+	CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.target);
+	f.pd_mv=0;f.bad_state=0x02000000;f.regs[0x20]=0;f.sample.current_ma=-800;
+	CHECK(!step(&f,&c,1000));CHECK(!c.fault && c.valid && c.state==NC_WAIT_INPUT);
 	setup(&f,&c,0);f.regs[0x20]=0;f.sample.current_ma=-800;f.bad_state=0x02000000;
 	CHECK(!step(&f,&c,0));CHECK(c.valid && !c.fault && !c.target);
 	f.bad_state=0x82000000;CHECK(step(&f,&c,1000)<0);CHECK(c.fault && !c.target);
@@ -480,6 +519,114 @@ int policy_call(void *p,const long long *v,int limit,int *state,int *voltage)
 	enum nc_state st=NC_WAIT_INPUT;int result=nc_decide(p,&s,v[10],limit,v[14],voltage,&st);
 	*state=st;return result;
 }
+static void pd_dynamic_tests(void)
+{
+	struct fake f;
+	struct nc_controller c;
+
+	/* OEM EmuEC.sys power/current budget table & BQ25710 IIN_HOST rounding. */
+	CHECK(nc_pd_limit_ma(5000, 3000) == 3000 && nc_bq_input_raw(3000) == 0x3c00);
+	CHECK(nc_pd_limit_ma(5000, 2000) == 2000 && nc_bq_input_raw(2000) == 0x2800);
+	CHECK(nc_pd_limit_ma(5000, 1500) == 1500 && nc_bq_input_raw(1500) == 0x1e00);
+	CHECK(nc_pd_limit_ma(5000, 500) == 500 && nc_bq_input_raw(500) == 0x0a00);
+	CHECK(nc_pd_limit_ma(9000, 3000) == 2770 && nc_bq_input_raw(2770) == 0x3700);
+	CHECK(nc_pd_limit_ma(9000, 2000) == 2000 && nc_bq_input_raw(2000) == 0x2800);
+	CHECK(nc_pd_limit_ma(12000, 3000) == 3000 && nc_bq_input_raw(3000) == 0x3c00);
+	CHECK(nc_pd_limit_ma(12000, 2000) == 2000 && nc_bq_input_raw(2000) == 0x2800);
+	CHECK(nc_pd_limit_ma(15000, 3000) == 2300 && nc_bq_input_raw(2300) == 0x2e00);
+	CHECK(nc_pd_limit_ma(15000, 2000) == 2000 && nc_bq_input_raw(2000) == 0x2800);
+	CHECK(nc_pd_limit_ma(20000, 3250) == 0); /* Conservative policy: never adopt > 15 V. */
+	CHECK(nc_pd_limit_ma(4400, 3000) == 0 && nc_pd_limit_ma(5000, 400) == 0);
+	CHECK(nc_bq_input_raw(450) == 0x0900 && nc_bq_input_raw(100) == 0x0900 && nc_bq_input_raw(4000) == 0x3c00);
+
+	/* 1. 5V-only PD charger (5V/2A) adopts directly with IIN_HOST=0x2800 and no Select_Capability. */
+	setup(&f, &c, 5000);
+	f.custom_pd = true; f.pdo_count = 1; f.pdos[0] = pdo_ma(5000, 2000); f.pd_index = 1;
+	CHECK(!step(&f, &c, 0));
+	CHECK(c.adopted && !f.selects && c.pd.mv == 5000 && c.pd.ma == 2000);
+	CHECK(c.input_raw == 0x2800 && c.target == NC_MAX_MA);
+
+	/* 2. 25W charger (5V/3A, 9V/3A, PPS APDO) upgrades 5V -> 9V/3A (2770 mA -> 0x3700) and skips PPS. */
+	setup(&f, &c, 5000);
+	f.custom_pd = true; f.pdo_count = 3;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(9000, 3000);
+	f.pdos[2] = 0xc0000000U | (110 << 17) | (33 << 8) | 60; /* PPS APDO */
+	f.pd_index = 1; f.accept_pdo = true;
+	CHECK(!step(&f, &c, 0)); CHECK(!c.adopted && c.state == NC_NEGOTIATING && !c.target);
+	CHECK(!step(&f, &c, 2000)); CHECK(f.selects == 1 && f.selected_idx == 2 && !c.target);
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.adopted && c.pd.mv == 9000 && c.pd.limit_ma == 2770 && c.input_raw == 0x3700 && c.target == NC_MAX_MA);
+
+	/* 3. 12V/2A (24 W) vs 15V/2A (30 W) chooses 15V/2A (0x2800). */
+	setup(&f, &c, 5000);
+	f.custom_pd = true; f.pdo_count = 3;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(12000, 2000);
+	f.pdos[2] = pdo_ma(15000, 2000);
+	f.pd_index = 1; f.accept_pdo = true;
+	CHECK(!step(&f, &c, 0)); CHECK(!step(&f, &c, 2000)); CHECK(f.selected_idx == 3);
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.adopted && c.pd.mv == 15000 && c.input_raw == 0x2800 && c.target == NC_MAX_MA);
+
+	/* 4. Conservative 20 V boot handoff: NEVER adopts 20 V; forces step-down to 15V/3A at 0 mA. */
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 4;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(9000, 3000);
+	f.pdos[2] = pdo_ma(15000, 3000);
+	f.pdos[3] = pdo_ma(20000, 3250);
+	f.pd_index = 4; f.accept_pdo = true;
+	CHECK(!step(&f, &c, 0));
+	CHECK(!c.adopted && !c.target && c.state == NC_NEGOTIATING && c.pd.mv == 20000 && c.pd.needs_select);
+	CHECK(nc_sleep_prepare(&c) < 0 && !c.sleeping && !c.target); /* Never sleep-charge at 20 V! */
+	CHECK(!step(&f, &c, 2000)); CHECK(f.selects == 1 && f.selected_idx == 3 && !c.target);
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.adopted && c.pd.mv == 15000 && c.input_raw == 0x2e00 && c.target == NC_MAX_MA);
+
+	/* 5. Conservative 20 V step-down refused by charger: times out at 10 s with ChargeCurrent=0. */
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 2;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(20000, 3250);
+	f.pd_index = 2; f.accept_pdo = false;
+	CHECK(!step(&f, &c, 0)); CHECK(!step(&f, &c, 2000)); CHECK(f.selects == 1 && f.selected_idx == 1 && !c.target);
+	CHECK(step(&f, &c, 8001) == -ETIMEDOUT); CHECK(c.fault == -ETIMEDOUT && !c.adopted && !c.target);
+
+	/* 6. 20 V-only charger (no <= 15 V Fixed PDO): immediately rejected with -ERANGE. */
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 1;
+	f.pdos[0] = pdo_ma(20000, 3250);
+	f.pd_index = 1;
+	CHECK(step(&f, &c, 0) == -ERANGE); CHECK(c.fault == -ERANGE && !c.adopted && !c.target);
+
+	/* 7. Corrupt RDO (rdo_ma > pdo_ma) rejected with -EPROTO. */
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 1;
+	f.pdos[0] = pdo_ma(9000, 2000);
+	f.pd_index = 1; f.pd_rdo_ma = 3000;
+	CHECK(step(&f, &c, 0) == -EPROTO); CHECK(c.fault == -EPROTO && !c.target);
+
+	/* 8. Hardware DPM clamp below IIN_HOST allowed; DPM above IIN_HOST rejected (-ESTALE). */
+	setup(&f, &c, 12000);
+	f.regs[0x3f] = 0x3c00; f.regs[0x22] = 0x2800;
+	CHECK(!step(&f, &c, 0)); CHECK(c.input_raw == 0x3c00 && c.input_dpm_raw == 0x2800 && c.target == NC_MAX_MA);
+	f.regs[0x22] = 0x3d00;
+	CHECK(step(&f, &c, 1000) == -ESTALE); CHECK(c.fault == -ESTALE && !c.target);
+
+	/* 9. M3 core helpers: nc_set_consumer OFF/ON, nc_select_pd_port interlock, nc_handoff_port preserves policy holds. */
+	setup(&f, &c, 15000);
+	f.sample.flags = 0x40e0; f.sample.capacity = 100;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_FULL && !c.target && c.policy.hold);
+	CHECK(nc_select_pd_port(&c, 2) == -EBUSY); /* Switch is ON -> refuse standby select! */
+	CHECK(!nc_set_consumer(&c, false)); CHECK(f.sw == 0 && nc_query_switches(&c) == 0 && nc_ac_present(&c) == 0);
+	CHECK(!nc_select_pd_port(&c, 2)); CHECK(f.selects == 1 && f.enters == 1);
+	CHECK(!nc_handoff_port(&c));
+	CHECK(!c.adopted && c.state == NC_WAIT_INPUT && c.policy.hold); /* Full hold preserved across port handoff! */
+	f.pd_mv = 12000;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.adopted && f.sw == 1 && c.input_raw == 0x3c00 && c.state == NC_FULL && !c.target);
+}
 #ifndef NC_SHARED_TEST
-int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
+int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
 #endif

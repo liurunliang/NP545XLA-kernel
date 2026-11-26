@@ -26,25 +26,81 @@ static struct platform_device *pdev;
 static struct i2c_adapter pd_bus, second_bus, bat_bus;
 static bool second_port;
 module_param(second_port, bool, 0444);
-static bool cable_on_second, both_sinks, no_contract;
+
+struct sim_port {
+	u32 pdos[7];
+	int pdo_count, index, rdo_ma, sw, selected;
+	bool attached, quiet, source_unattached, no_contract, irq_low;
+	int wake_glitch_reads, eagain_reads;
+};
+
+static struct sim_port ports[2];
 static unsigned int wrong_port_writes, inactive_reads;
+static unsigned int both_switches_on, iin_while_charging;
 static struct gpio_chip gpio;
-static int irq, mv = 15000, soc = 90, temp = 290, volts = 8400, flags = 0x80;
-static bool second_low;
-static bool offer12 = true, low, fail_charge, pd_quiet, source_unattached;
+static int irq, soc = 90, temp = 290, volts = 8400, flags = 0x80;
+static bool fault_injected, fail_charge;
 static int full_mah = 5263;
 static u16 regs[256];
-static unsigned int writes[256], selections, selected = 3;
+static unsigned int writes[256], selections;
+
 static void put(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
-static u32 fixed(int v_mv) { return (v_mv / 50) << 10 | 300; }
-static u32 state(void) { return mv ? 0x01000015 : source_unattached ? 0x02000000 : 0; }
+static u32 fixed_ma(int v_mv, int ma) { return (u32)((v_mv / 50) << 10 | (ma / 10)); }
+static u32 fixed(int v_mv) { return fixed_ma(v_mv, 3000); }
+
+static int port_mv(const struct sim_port *p)
+{
+	if (!p->attached || p->index < 1 || p->index > p->pdo_count)
+		return 0;
+	return (int)((p->pdos[p->index - 1] >> 10) & 1023) * 50;
+}
+
+static u32 port_state(const struct sim_port *p)
+{
+	return p->attached ? 0x01000015 : p->source_unattached ? 0x02000000 : 0;
+}
+
+static bool any_switch_on(void)
+{
+	return ports[0].sw || ports[1].sw;
+}
+
+static void sync_vbus(void)
+{
+	if (fault_injected)
+		return;
+	regs[0x20] = any_switch_on() ? 0x8000 : 0;
+}
+
+static void set_default_pdos(struct sim_port *p, bool offer12, int mv)
+{
+	p->pdo_count = 3;
+	p->pdos[0] = fixed(5000);
+	p->pdos[1] = fixed(offer12 ? 12000 : 9000);
+	p->pdos[2] = fixed(15000);
+	p->attached = mv != 0;
+	p->index = mv == 5000 ? 1 : mv == 12000 ? 2 : 3;
+	p->rdo_ma = 3000;
+	p->selected = p->index;
+	p->quiet = p->source_unattached = p->no_contract = false;
+	p->wake_glitch_reads = p->eagain_reads = 0;
+}
+
+static void detach_port(struct sim_port *p)
+{
+	p->attached = false;
+	p->sw = 0;
+	p->quiet = p->source_unattached = p->no_contract = false;
+	p->wake_glitch_reads = p->eagain_reads = 0;
+}
+
 static int sbs(u8 reg)
 {
 	switch (reg) {
 	case 3: return 0;
 	case 8: return temp + 2731;
 	case 9: return volts;
-	case 0xa: return (u16)(mv ? regs[0x14] : -800);
+	case 0xa: return (u16)(any_switch_on() ? regs[0x14] : -800);
 	case 0xd: return soc;
 	case 0xf: return 4500;
 	case 0x10: return full_mah;
@@ -59,35 +115,76 @@ static int sbs(u8 reg)
 	default: return 0;
 	}
 }
+
 static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 {
 	u8 *data;
-	unsigned int reg, value, index;
-	int ret = count;
+	unsigned int reg, value;
+	int i, ret = count;
 	bool is_pd = adap == &pd_bus || adap == &second_bus;
-	bool inactive;
+	struct sim_port *p = adap == &second_bus ? &ports[1] : &ports[0];
+	struct sim_port *other = adap == &second_bus ? &ports[0] : &ports[1];
 
 	mutex_lock(&lock);
-	inactive = is_pd && ((adap == &second_bus) != cable_on_second);
-	if (inactive) {
+	if (is_pd && !p->attached) {
 		if (count == 2 && msgs[0].addr == 0x33 && msgs[0].len == 2 &&
-		    msgs[0].buf[0] == 0 && msgs[0].buf[1] == 0x20 &&
-		    (msgs[1].flags & I2C_M_RD) && msgs[1].len == 4) {
-			/* Idle CC discovery alternates between low power NACK
-			 * and a readable source state on the physical board. */
-			if (!both_sinks && (++inactive_reads & 1))
+		    !(msgs[0].flags & I2C_M_RD) && (msgs[1].flags & I2C_M_RD)) {
+			reg = msgs[0].buf[0] << 8 | msgs[0].buf[1];
+			data = msgs[1].buf;
+			memset(data, 0, msgs[1].len);
+			if (reg == 0x20 && msgs[1].len == 4) {
+				if (p->wake_glitch_reads > 0) {
+					p->wake_glitch_reads--;
+					put(data, 0xffff4400U);
+				} else if (p->eagain_reads > 0) {
+					p->eagain_reads--;
+					put(data, 0x00000001U);
+				} else if (p->quiet) {
+					ret = -ENXIO;
+				} else if (p->source_unattached) {
+					put(data, 0x02000000U);
+				} else if (second_port && other->attached) {
+					if (++inactive_reads & 1)
+						ret = -ENXIO;
+					else
+						put(data, 0x03000000U);
+				} else {
+					put(data, 0);
+				}
+			} else if (reg == 8) {
+				if (p->quiet)
+					ret = -ENXIO;
+			} else if (reg == 0x14 && !p->quiet) {
+				data[1] = p->sw;
+			} else if (reg == 0x60 && !p->quiet) {
+				put(data, 0xa0);
+			} else if (reg == 0x30 && !p->quiet) {
+				/* Zeroed status bytes. */
+			} else {
 				ret = -ENXIO;
-			else
-				put(msgs[1].buf, both_sinks ? 0x01000015 : 0x03000000);
-		} else {
-			if (count == 1)
+			}
+		} else if (count == 1 && !(msgs[0].flags & I2C_M_RD) && msgs[0].addr == 0x33 &&
+			   msgs[0].len >= 3 && msgs[0].buf[0] == 0 && msgs[0].buf[1] == 0x10) {
+			data = msgs[0].buf;
+			if (msgs[0].len == 3 && data[2] == 1) {
+				p->irq_low = false;
+			} else if (msgs[0].len == 4 && data[2] == 3 && data[3] == 0x92 && !p->quiet) {
+				/* Read-only switch query prep. */
+			} else if (msgs[0].len == 8 && data[2] == 3 && data[3] == 0x91 &&
+				   data[5] == 0 && data[7] == 0 && !p->quiet) {
+				p->sw = 0;
+				sync_vbus();
+			} else {
 				wrong_port_writes++;
+				ret = -ENXIO;
+			}
+		} else {
 			ret = -ENXIO;
 		}
 		mutex_unlock(&lock);
 		return ret;
 	}
-	if (is_pd && pd_quiet) {
+	if (is_pd && p->quiet) {
 		mutex_unlock(&lock);
 		return -ENXIO;
 	}
@@ -97,17 +194,21 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len == 2) {
 			reg = msgs[0].buf[0] << 8 | msgs[0].buf[1];
 			switch (reg) {
-			case 0x20: put(data, state()); break;
+			case 0x20: put(data, port_state(p)); break;
 			case 0x60: put(data, 0xa0); break;
-			case 0x14: data[1] = !!mv; break;
+			case 0x14: data[1] = p->sw; break;
 			case 0x260:
-				data[0] = 1; data[1] = 0x30;
-				put(data + 4, fixed(5000)); put(data + 8, fixed(offer12 ? 12000 : 9000));
-				put(data + 12, fixed(15000)); break;
+				data[0] = 1;
+				data[1] = (u8)(p->pdo_count << 4);
+				for (i = 0; i < p->pdo_count; i++)
+					put(data + 4 + 4 * i, p->pdos[i]);
+				break;
 			case 0x240:
-				index = mv == 5000 ? 1 : mv == 12000 ? 2 : 3;
-				data[0] = 2; data[1] = 0x10;
-				put(data + 4, index << 28 | 300 << 10 | 300); break;
+				data[0] = 2;
+				data[1] = 0x10;
+				put(data + 4, ((u32)p->index << 28) |
+				    ((u32)(p->rdo_ma / 10) << 10) | (u32)(p->rdo_ma / 10));
+				break;
 			case 8: case 0x30: break;
 			default: ret = -EINVAL;
 			}
@@ -120,25 +221,36 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 		data = msgs[0].buf;
 		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len >= 3 && data[0] == 0 && data[1] == 0x10) {
 			if (msgs[0].len == 3 && data[2] == 1) {
-				if (adap == &second_bus)
-					second_low = false;
-				else
-					low = false;
+				p->irq_low = false;
 			} else if (msgs[0].len >= 4 && data[2] == 3) {
 				switch (data[3]) {
 				case 0x92: break;
-				case 3: selected = data[4]; selections++; break;
+				case 3: p->selected = data[4]; selections++; break;
 				case 2:
-					if (!no_contract)
-						mv = selected == 2 ? 12000 : 15000;
+					if (!p->no_contract && p->selected >= 1 && p->selected <= p->pdo_count) {
+						p->index = p->selected;
+						p->rdo_ma = (int)(p->pdos[p->index - 1] & 1023) * 10;
+					}
 					break;
-				case 0x91: break;
+				case 0x91:
+					if (msgs[0].len != 8 || data[4] != 0 || data[6] != 0 ||
+					    !((data[5] == 1 && data[7] == 2) || (data[5] == 0 && data[7] == 0))) {
+						ret = -EINVAL;
+						break;
+					}
+					if (data[5] == 1 && other->sw)
+						both_switches_on++;
+					p->sw = data[5];
+					sync_vbus();
+					break;
 				default: ret = -EINVAL;
 				}
 			} else ret = -EINVAL;
 		} else if (!is_pd && msgs[0].addr == 9 && msgs[0].len == 3) {
 			reg = data[0]; value = data[1] | data[2] << 8;
 			writes[reg]++;
+			if (reg == 0x3f && regs[0x14] != 0)
+				iin_while_charging++;
 			if (sleep_active && reg == 0x14 && !value)
 				sleep_zero_writes++;
 			if (reg == 0x14 && value && fail_charge) ret = -EIO;
@@ -155,38 +267,143 @@ static u32 functionality(struct i2c_adapter *a) { return I2C_FUNC_I2C | I2C_FUNC
 static const struct i2c_algorithm algo = { .master_xfer = transfer, .functionality = functionality };
 static int direction(struct gpio_chip *gc, unsigned int offset) { return 1; }
 static int input(struct gpio_chip *gc, unsigned int offset) { return 0; }
-static int get(struct gpio_chip *gc, unsigned int offset) { return offset == 119 ? !READ_ONCE(second_low) : !READ_ONCE(low); }
-static int to_irq(struct gpio_chip *gc, unsigned int offset) { return offset == 101 ? irq : offset == 119 && second_port ? irq + 1 : -EINVAL; }
+static int get(struct gpio_chip *gc, unsigned int offset)
+{
+	return offset == 119 ? !READ_ONCE(ports[1].irq_low) : !READ_ONCE(ports[0].irq_low);
+}
+static int to_irq(struct gpio_chip *gc, unsigned int offset)
+{
+	return offset == 101 ? irq : offset == 119 && second_port ? irq + 1 : -EINVAL;
+}
 static void irq_noop(struct irq_data *data) { }
 static int irq_type(struct irq_data *data, unsigned int type) { return 0; }
 static struct irq_chip chip = { .name = "np545-sim", .irq_mask = irq_noop,
 	.irq_unmask = irq_noop, .irq_set_type = irq_type };
 
+static int active_port_idx(void)
+{
+	if (ports[1].sw)
+		return 1;
+	if (ports[0].sw)
+		return 0;
+	if (ports[1].attached && !ports[0].attached)
+		return 1;
+	return 0;
+}
+
 static ssize_t scenario_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t len)
 {
-	int ret = 0;
+	int ret = 0, target_idx = 0;
 	bool notify = true;
-	int event_irq;
+	struct sim_port *p;
+
 	mutex_lock(&lock);
+	target_idx = active_port_idx();
+	p = &ports[target_idx];
+
 	if (sysfs_streq(buf, "ic19") || sysfs_streq(buf, "ic19-timeout") ||
 	    sysfs_streq(buf, "ic10")) {
-		cable_on_second = !sysfs_streq(buf, "ic10");
-		no_contract = sysfs_streq(buf, "ic19-timeout");
-		pd_quiet = source_unattached = both_sinks = false;
-		mv = 5000; offer12 = true; regs[0x20] = 0x8000;
-	} else if (sysfs_streq(buf, "both") || sysfs_streq(buf, "one")) {
-		both_sinks = sysfs_streq(buf, "both");
+		bool on_second = !sysfs_streq(buf, "ic10");
+		detach_port(&ports[0]);
+		detach_port(&ports[1]);
+		target_idx = on_second ? 1 : 0;
+		p = &ports[target_idx];
+		set_default_pdos(p, true, 5000);
+		p->no_contract = sysfs_streq(buf, "ic19-timeout");
+		p->sw = 1;
+		fault_injected = false;
+		sync_vbus();
+	} else if (sysfs_streq(buf, "peer-glitch")) {
+		int peer = target_idx ^ 1;
+		detach_port(&ports[peer]);
+		ports[peer].wake_glitch_reads = 1;
+		ports[peer].eagain_reads = 2;
 		notify = false;
-	} else if (sysfs_streq(buf, "detach")) { mv = 0; regs[0x20] = 0; }
-	else if (sysfs_streq(buf, "quiet")) { pd_quiet = true; notify = false; }
-	else if (sysfs_streq(buf, "unattached-source")) { pd_quiet = false; source_unattached = true; notify = false; }
-	else if (sysfs_streq(buf, "12")) { pd_quiet = source_unattached = false; mv = 12000; regs[0x20] = 0x8000; }
-	else if (sysfs_streq(buf, "15")) { pd_quiet = source_unattached = false; mv = 15000; regs[0x20] = 0x8000; }
-	else if (sysfs_streq(buf, "5v12") || sysfs_streq(buf, "5v15")) {
-		pd_quiet = source_unattached = false; mv = 5000; offer12 = sysfs_streq(buf, "5v12"); regs[0x20] = 0x8000;
+	} else if (sysfs_streq(buf, "peer-tie")) {
+		int peer = target_idx ^ 1;
+		set_default_pdos(&ports[peer], false, 5000); /* 5V -> negotiates 15V/3A (34.5 W) */
+		ports[peer].sw = 0;
+		target_idx = peer;
+	} else if (sysfs_streq(buf, "peer-stronger")) {
+		int peer = target_idx ^ 1;
+		set_default_pdos(&ports[peer], true, 5000); /* 5V -> negotiates 12V/3A (36.0 W) */
+		ports[peer].sw = 0;
+		target_idx = peer;
+	} else if (sysfs_streq(buf, "unplug-active")) {
+		detach_port(p);
+		fault_injected = false;
+		sync_vbus();
+	} else if (sysfs_streq(buf, "both-sw-on")) {
+		int peer = target_idx ^ 1;
+		set_default_pdos(&ports[peer], false, 15000);
+		ports[peer].sw = 1;
+		fault_injected = false;
+		sync_vbus();
+		notify = false;
+	} else if (sysfs_streq(buf, "5v-only")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 1; p->pdos[0] = fixed_ma(5000, 2000);
+		p->attached = true; p->index = 1; p->rdo_ma = 2000; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "9v25w")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 3;
+		p->pdos[0] = fixed_ma(5000, 3000);
+		p->pdos[1] = fixed_ma(9000, 3000);
+		p->pdos[2] = 0xc0000000U | (110 << 17) | (33 << 8) | 60; /* PPS APDO */
+		p->attached = true; p->index = 1; p->rdo_ma = 3000; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "12v2a")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 2;
+		p->pdos[0] = fixed_ma(5000, 3000);
+		p->pdos[1] = fixed_ma(12000, 2000);
+		p->attached = true; p->index = 1; p->rdo_ma = 3000; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "20v-stepdown")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 4;
+		p->pdos[0] = fixed_ma(5000, 3000);
+		p->pdos[1] = fixed_ma(9000, 3000);
+		p->pdos[2] = fixed_ma(15000, 3000);
+		p->pdos[3] = fixed_ma(20000, 3250);
+		p->attached = true; p->index = 4; p->rdo_ma = 3250; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "20v-only")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 1;
+		p->pdos[0] = fixed_ma(20000, 3250);
+		p->attached = true; p->index = 1; p->rdo_ma = 3250; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "detach-quiet")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		ports[0].quiet = ports[1].quiet = true;
+		fault_injected = false; sync_vbus();
+		notify = false;
+	} else if (sysfs_streq(buf, "detach")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "quiet")) {
+		p->quiet = true; notify = false;
+	} else if (sysfs_streq(buf, "unattached-source")) {
+		p->quiet = false; p->source_unattached = true; notify = false;
+	} else if (sysfs_streq(buf, "12")) {
+		set_default_pdos(p, true, 12000); p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "15")) {
+		set_default_pdos(p, true, 15000); p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "5v12") || sysfs_streq(buf, "5v15")) {
+		set_default_pdos(p, sysfs_streq(buf, "5v12"), 5000); p->sw = 1;
+		fault_injected = false; sync_vbus();
 	} else if (sysfs_streq(buf, "full")) { soc = 100; flags = 0x40e0; }
 	else if (sysfs_streq(buf, "95")) { soc = 95; flags = 0x80; }
-	else if (sysfs_streq(buf, "fault")) { regs[0x20] = 0x8080; }
+	else if (sysfs_streq(buf, "fault")) { fault_injected = true; regs[0x20] = 0x8080; }
 	else if (sysfs_streq(buf, "write-fail")) { fail_charge = true; }
 	else if (sysfs_streq(buf, "write-ok")) { fail_charge = false; }
 	else if (sysfs_streq(buf, "hot")) { temp = 401; }
@@ -199,16 +416,18 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; }
 	else if (sysfs_streq(buf, "v8696")) { regs[0x15] = 8696; notify = false; }
 	else ret = -EINVAL;
-	event_irq = cable_on_second ? irq + 1 : irq;
+
 	if (!ret && notify) {
-		if (cable_on_second)
-			second_low = true;
-		else
-			low = true;
+		if (target_idx == 1 && second_port)
+			ports[1].irq_low = true;
+		else {
+			target_idx = 0;
+			ports[0].irq_low = true;
+		}
 	}
 	mutex_unlock(&lock);
 	if (ret) return ret;
-	if (notify) generic_handle_irq_safe(event_irq);
+	if (notify) generic_handle_irq_safe(target_idx == 1 ? irq + 1 : irq);
 	return len;
 }
 static DEVICE_ATTR_WO(scenario);
@@ -216,8 +435,10 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
 {
 	ssize_t len;
 	mutex_lock(&lock);
-	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u wrong_port_writes=%u\n",
-			mv, regs[0x14], regs[0x15], regs[0x3f], regs[0x12], writes[0x12], selections, wrong_port_writes);
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d\n",
+			 port_mv(&ports[active_port_idx()]), regs[0x14], regs[0x15], regs[0x3f],
+			 regs[0x12], writes[0x12], selections, wrong_port_writes,
+			 both_switches_on, iin_while_charging, ports[0].sw, ports[1].sw);
 	mutex_unlock(&lock);
 	return len;
 }
@@ -233,9 +454,6 @@ static int add_bus(struct i2c_adapter *bus, const char *name, const char *path)
 	if (!bus->dev.of_node) return -ENODEV;
 	return i2c_add_adapter(bus);
 }
-/* Real I2C core rejects transfers during the noirq window. The production
- * charger must wait for adapter resume and early callbacks before maintenance.
- */
 static int sim_suspend(struct device *dev)
 {
 	if (sleep_case) { sleep_suspend++; sleep_active = true; }
@@ -270,7 +488,7 @@ static int sim_resume_early(struct device *dev)
 	mutex_lock(&lock);
 	sleep_early++;
 	if (sleep_case == 2 && sleep_early == 1) { soc = 95; flags = 0x80; }
-	if (sleep_case == 3 && sleep_early == 1) regs[0x20] = 0x8080;
+	if (sleep_case == 3 && sleep_early == 1) { fault_injected = true; regs[0x20] = 0x8080; }
 	mutex_unlock(&lock);
 	if ((sleep_case == 1 && sleep_early == 3) ||
 	    (sleep_case == 2 && sleep_early == 4) ||
@@ -301,15 +519,17 @@ static struct platform_driver sim_driver = {
 };
 static int __init sim_init(void)
 {
-	int ret;
+	int ret, active = (second_port && sleep_case) ? 1 : 0;
+
 	if (!of_machine_is_compatible("linux,np545-charge-sim") || sleep_case > 4) return -ENODEV;
+	memset(ports, 0, sizeof(ports));
 	regs[0xfe] = 0x40; regs[0xff] = 0x89; regs[0x12] = 0xe70e;
 	regs[0x14] = 3776; regs[0x15] = 8760; regs[0x20] = 0x8000;
 	regs[0x3f] = regs[0x22] = 0x2e00;
-	if (second_port && sleep_case)
-		cable_on_second = true;
+	set_default_pdos(&ports[active], true, sleep_case == 2 ? 12000 : 15000);
+	ports[active].sw = 1;
 	if (sleep_case == 2) {
-		mv = 12000; soc = 100; flags = 0x40e0;
+		soc = 100; flags = 0x40e0;
 		regs[0x3f] = regs[0x22] = 0x3c00;
 	}
 	ret = platform_driver_register(&sim_driver);

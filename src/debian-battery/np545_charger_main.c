@@ -85,6 +85,11 @@ struct np545_charger {
 	int irq[2];
 	u64 irq_window;
 	unsigned int irq_count;
+	unsigned int peer_errors;
+	u64 peer_seen_ms;
+	u32 peer_req_pdo;
+	u8 peer_req_index;
+	bool peer_requested;
 };
 
 static struct gpiod_lookup_table gpio_lookup = {
@@ -136,6 +141,25 @@ static int read_port(struct i2c_client *pd, u16 reg, u8 *data, unsigned int len)
 }
 enum port_role { NO_INPUT, SINK_INPUT };
 
+static void wake_port(struct i2c_client *pd)
+{
+	u8 wake;
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		int ret = read_port(pd, 8, &wake, 1);
+
+		if (ret == -ENXIO || ret == -EREMOTEIO)
+			break;
+	}
+	usleep_range(5000, 5100);
+}
+
+static bool role_retryable(int ret)
+{
+	return ret >= 0 || ret == -EAGAIN || ret == -EPROTO;
+}
+
 static int read_role(struct i2c_client *pd, u32 *state)
 {
 	u8 data[4];
@@ -160,26 +184,95 @@ static int read_role(struct i2c_client *pd, u32 *state)
 static int port_role(struct i2c_client *pd)
 {
 	u32 a = 0, b = 0;
-	int first = read_role(pd, &a);
-	int second = read_role(pd, &b);
+	int attempt, first = -EAGAIN, second = -EAGAIN;
 
-	if (first < 0 || second < 0 || first != second) {
-		dev_warn_ratelimited(&pd->dev, "unstable role: %d/0x%08x %d/0x%08x\n",
-				     first, a, second, b);
-		return first < 0 ? first : second < 0 ? second : -EAGAIN;
+	for (attempt = 0; attempt < 3; attempt++) {
+		a = 0;
+		b = 0;
+		first = read_role(pd, &a);
+		second = read_role(pd, &b);
+		if (first >= 0 && first == second)
+			return first;
+		if (attempt == 2 || !role_retryable(first) || !role_retryable(second))
+			break;
+		if (first == -EPROTO || second == -EPROTO ||
+		    first == -EAGAIN || second == -EAGAIN)
+			wake_port(pd);
+		else
+			usleep_range(5000, 5100);
 	}
-	return first;
+	dev_warn_ratelimited(&pd->dev, "unstable role: %d/0x%08x %d/0x%08x\n",
+			     first, a, second, b);
+	return first < 0 ? first : second < 0 ? second : -EAGAIN;
+}
+
+static int port_switches(struct np545_charger *c, enum pd_port port)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = port;
+	ret = nc_query_switches(&c->core);
+	c->port = owner;
+	return ret;
+}
+
+static int port_set_consumer(struct np545_charger *c, enum pd_port port, bool on)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = port;
+	ret = nc_set_consumer(&c->core, on);
+	c->port = owner;
+	return ret;
+}
+
+static int port_read_pd(struct np545_charger *c, enum pd_port port, struct nc_pd *pd)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = port;
+	ret = nc_read_pd(&c->core, pd);
+	c->port = owner;
+	return ret;
+}
+
+static int port_select_pd(struct np545_charger *c, enum pd_port port, u8 index)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = port;
+	ret = nc_select_pd_port(&c->core, index);
+	c->port = owner;
+	return ret;
+}
+
+static void reset_peer_state(struct np545_charger *c)
+{
+	c->peer_seen_ms = 0;
+	c->peer_req_pdo = 0;
+	c->peer_req_index = 0;
+	c->peer_requested = false;
 }
 
 static int check_peer(void *context)
 {
 	struct np545_charger *c = context;
-	int role;
+	enum pd_port other = c->port == IC10 ? IC19 : IC10;
+	int role, sw;
 
 	if (!dual_port)
 		return 0;
-	role = port_role(c->pd[c->port == IC10 ? IC19 : IC10]);
-	return role == SINK_INPUT ? -EBUSY : role;
+	role = port_role(c->pd[other]);
+	if (role != SINK_INPUT)
+		return role;
+	sw = port_switches(c, other);
+	if (sw < 0)
+		return sw;
+	return sw ? -EBUSY : 0;
 }
 static int read_pd(void *context, u16 reg, u8 *data, unsigned int len)
 {
@@ -225,6 +318,148 @@ static int ack_port(struct np545_charger *c, enum pd_port port, bool *detached)
 	return ret;
 }
 
+static int wait_vbus_dropped(struct np545_charger *c)
+{
+	int i, ac;
+
+	for (i = 0; i < 10; i++) {
+		ac = nc_ac_present(&c->core);
+		if (ac <= 0)
+			return ac;
+		wait_ms(c, 50);
+	}
+	return -EAGAIN;
+}
+
+/* Break-before-make port switch: always stop BQ charging and verify the old
+ * Consumer Switch is OFF (and VBUS dropped if target is not already feeding
+ * VBUS) before handing ownership to target.
+ */
+static int switch_active_port(struct np545_charger *c, enum pd_port target, bool old_connected)
+{
+	enum pd_port old = c->port;
+	int sw, ret;
+
+	ret = nc_stop(&c->core);
+	if (ret)
+		return ret;
+	sw = port_switches(c, old);
+	if (old_connected && sw < 0)
+		return sw;
+	if (sw > 0) {
+		ret = port_set_consumer(c, old, false);
+		if (ret)
+			return ret;
+	}
+	sw = port_switches(c, target);
+	if (sw < 0)
+		return sw;
+	if (!sw) {
+		ret = wait_vbus_dropped(c);
+		if (ret)
+			return ret;
+	}
+	ret = nc_handoff_port(&c->core);
+	if (ret)
+		return ret;
+	c->port = target;
+	reset_peer_state(c);
+	c->peer_errors = 0;
+	dev_info(c->dev, "switching input %s -> %s\n",
+		 old == IC19 ? "ic19" : "ic10",
+		 target == IC19 ? "ic19" : "ic10");
+	return 0;
+}
+
+/* OEM EmuEC.sys dual-sink arbitration: standby port independently negotiates
+ * its best <= 15 V Fixed PDO with its Consumer Switch OFF; strictly higher
+ * effective wattage triggers break-before-make switch (tie keeps current port).
+ */
+static int arbitrate_dual_sink(struct np545_charger *c)
+{
+	struct nc_controller *core = &c->core;
+	enum pd_port other = c->port == IC10 ? IC19 : IC10;
+	struct nc_pd cur_pd, peer_pd;
+	int sw_cur, sw_peer, cur_ret, peer_ret, ret;
+	bool peer_ready, cur_broken, cur_ready, cur_ceiling_lower;
+
+	sw_cur = port_switches(c, c->port);
+	sw_peer = port_switches(c, other);
+	if (sw_cur < 0 || sw_peer < 0) {
+		core->valid = false;
+		ret = nc_stop(core);
+		dev_warn_ratelimited(c->dev, "dual switch query failed: cur=%d peer=%d stop=%d\n",
+				     sw_cur, sw_peer, ret);
+		return ret ? ret : (sw_cur < 0 ? sw_cur : sw_peer);
+	}
+	if (sw_cur && sw_peer) {
+		core->valid = false;
+		ret = nc_stop(core);
+		if (ret)
+			return ret;
+		dev_warn(c->dev, "both consumer switches active; disabling standby %s\n",
+			 other == IC19 ? "ic19" : "ic10");
+		ret = port_set_consumer(c, other, false);
+		if (ret)
+			return ret;
+	} else if (!sw_cur && sw_peer) {
+		if (!core->adopted) {
+			c->port = other;
+			other = c->port == IC10 ? IC19 : IC10;
+			reset_peer_state(c);
+		} else {
+			core->valid = false;
+			ret = nc_stop(core);
+			if (ret)
+				return ret;
+			ret = port_set_consumer(c, other, false);
+			if (ret)
+				return ret;
+		}
+	}
+
+	cur_ret = port_read_pd(c, c->port, &cur_pd);
+	peer_ret = port_read_pd(c, other, &peer_pd);
+
+	if (peer_ret == 0 && peer_pd.ready && peer_pd.needs_select) {
+		u64 now = clock_ms(c);
+
+		if (!c->peer_seen_ms || c->peer_req_pdo != peer_pd.pdo ||
+		    c->peer_req_index != peer_pd.wanted_index) {
+			c->peer_seen_ms = now;
+			c->peer_requested = false;
+			c->peer_req_pdo = peer_pd.pdo;
+			c->peer_req_index = peer_pd.wanted_index;
+		}
+		if (!c->peer_requested && now - c->peer_seen_ms >= 2000) {
+			ret = port_select_pd(c, other, peer_pd.wanted_index);
+			if (!ret)
+				c->peer_requested = true;
+			else
+				dev_warn_ratelimited(c->dev, "standby %s PDO select failed: %d\n",
+						     other == IC19 ? "ic19" : "ic10", ret);
+		}
+	} else if (peer_ret == 0 && peer_pd.ready && !peer_pd.needs_select) {
+		reset_peer_state(c);
+	}
+
+	peer_ready = peer_ret == 0 && peer_pd.ready && !peer_pd.needs_select &&
+		     peer_pd.effective_mw > 0;
+	cur_broken = cur_ret < 0 || core->fault != 0;
+	cur_ready = cur_ret == 0 && cur_pd.ready && !cur_pd.needs_select;
+	cur_ceiling_lower = cur_ret == 0 && cur_pd.ready && cur_pd.needs_select &&
+			    peer_pd.effective_mw > cur_pd.wanted_mw;
+
+	if (peer_ready && (cur_broken ||
+	    (cur_ready && peer_pd.effective_mw > cur_pd.effective_mw) ||
+	    cur_ceiling_lower)) {
+		ret = switch_active_port(c, other, true);
+		if (ret)
+			return ret;
+	}
+	return nc_step(core, false);
+}
+
 /* Called under lock, with the buses awake. Only the active core owns BQ. */
 static int awake_step(struct np545_charger *c, bool irq_detach)
 {
@@ -236,7 +471,18 @@ static int awake_step(struct np545_charger *c, bool irq_detach)
 		return nc_step(core, irq_detach);
 	role = port_role(c->pd[c->port]);
 	peer = port_role(c->pd[other]);
-	if (role < 0 || peer < 0 || (role == SINK_INPUT && peer == SINK_INPUT)) {
+	if (role == SINK_INPUT && !irq_detach && core->adopted &&
+	    (peer == -EAGAIN || peer == -EPROTO) && ++c->peer_errors < 3) {
+		dev_dbg(c->dev, "transient peer role error %d (%u/2) on %s\n",
+			peer, c->peer_errors, other == IC19 ? "ic19" : "ic10");
+		return 0;
+	}
+	if (peer >= 0)
+		c->peer_errors = 0;
+	if (peer != SINK_INPUT)
+		reset_peer_state(c);
+	if (role < 0 || peer < 0) {
+		c->peer_errors = 0;
 		core->valid = false;
 		ret = nc_stop(core);
 		dev_warn_ratelimited(c->dev, "input unresolved: ic10=%d ic19=%d stop=%d\n",
@@ -244,7 +490,15 @@ static int awake_step(struct np545_charger *c, bool irq_detach)
 				     c->port == IC19 ? role : peer, ret);
 		return ret ? ret : -EAGAIN;
 	}
+	if (role == SINK_INPUT && peer == SINK_INPUT && !irq_detach)
+		return arbitrate_dual_sink(c);
 	if (irq_detach || role == NO_INPUT) {
+		if (role == NO_INPUT && peer == SINK_INPUT) {
+			ret = switch_active_port(c, other, false);
+			if (ret)
+				return ret;
+			return nc_step(core, false);
+		}
 		/* Detach may precede the gauge or BQ by a sample. Wait at
 		 * zero current until the previous path is electrically gone.
 		 */
@@ -254,12 +508,10 @@ static int awake_step(struct np545_charger *c, bool irq_detach)
 			if (ret)
 				return ret;
 		}
-		if (role == NO_INPUT && peer == SINK_INPUT) {
-			c->port = other;
-			dev_info(c->dev, "selecting input %s\n", other == IC19 ? "ic19" : "ic10");
-		} else if (role == NO_INPUT) {
+		if (role == NO_INPUT) {
 			/* IC10 is the confirmed offline wake source. */
 			c->port = IC10;
+			reset_peer_state(c);
 			return nc_idle_input(core);
 		}
 	}
@@ -379,7 +631,9 @@ static int get_prop(struct power_supply *psy, enum power_supply_property prop,
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT: val->intval = core->target * 1000; break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE: val->intval = core->voltage * 1000; break;
-	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT: val->intval = (core->input_raw >> 8) * 50000; break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		val->intval = (min(core->input_raw, core->input_dpm_raw) >> 8) * 50000;
+		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX: val->intval = core->adopted ? core->pd.mv * 1000 : 0; break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX: val->intval = core->adopted ? core->pd.ma * 1000 : 0; break;
 	default: ret = -EINVAL;
@@ -860,7 +1114,11 @@ static int suspend_driver(struct device *dev)
 	struct np545_charger *c = dev_get_drvdata(dev);
 	int ret;
 	disable_input_irqs(c);
-	mutex_lock(&c->lock); c->suspended = true; mutex_unlock(&c->lock);
+	mutex_lock(&c->lock);
+	c->suspended = true;
+	c->peer_errors = 0;
+	reset_peer_state(c);
+	mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
 #ifdef NP545_S2IDLE_MAINTENANCE
 	mutex_lock(&c->lock);
@@ -893,6 +1151,8 @@ static int resume_driver(struct device *dev)
 	bool detached;
 	int ret;
 	mutex_lock(&c->lock);
+	c->peer_errors = 0;
+	reset_peer_state(c);
 #ifdef NP545_S2IDLE_MAINTENANCE
 	if (!c->maintenance_resumed) {
 		ret = nc_stop(&c->core);

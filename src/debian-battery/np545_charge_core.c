@@ -70,6 +70,48 @@ int nc_stop(struct nc_controller *c)
 	c->stop_error = ret;
 	return ret;
 }
+/* OEM EmuEC.sys (0x14001a2b8) per-voltage input power/current budget table.
+ * Conservative policy: never return a positive budget above 15000 mV.
+ */
+int nc_pd_limit_ma(int mv, int ma)
+{
+	u32 power_uw, cap_ma, budget;
+
+	if (mv < 4500 || mv > 15000 || ma < 500 || ma > 5000)
+		return 0;
+	if (mv <= 5000) {
+		power_uw = 15000000U;
+		cap_ma = 3000U;
+	} else if (mv <= 9000) {
+		power_uw = 25000000U;
+		cap_ma = 2770U;
+	} else if (mv <= 12000) {
+		power_uw = 36000000U;
+		cap_ma = 3000U;
+	} else {
+		power_uw = 35000000U;
+		cap_ma = 2300U;
+	}
+	budget = power_uw / (u32)mv;
+	if (budget > cap_ma)
+		budget = cap_ma;
+	return (u32)ma < budget ? ma : (int)budget;
+}
+/* BQ25710 IIN_HOST (0x3f) uses 50 mA/LSB in bits [14:8] (0x0900..0x3c00). */
+int nc_bq_input_raw(int ma)
+{
+	int steps = ma / 50;
+
+	if (steps < 9)
+		steps = 9;
+	if (steps > 60)
+		steps = 60;
+	return steps << 8;
+}
+static bool valid_input_raw(int raw)
+{
+	return raw >= 0x0900 && raw <= 0x4100 && !(raw & 0xff);
+}
 static int settings(struct nc_controller *c, bool adopt)
 {
 	int opt, voltage, target, host, dpm;
@@ -80,7 +122,7 @@ static int settings(struct nc_controller *c, bool adopt)
 	if (opt != 0xe70e || (voltage != 8400 && voltage != NC_WARM_MV &&
 	    (voltage < NC_MIN_MAIN_MV || voltage > NC_PACK_MV || voltage % 8)))
 		return -ESTALE;
-	if (host != dpm || (host != 0x0900 && host != 0x2e00 && host != 0x3c00 && host != 0x4100))
+	if (!valid_input_raw(host) || !valid_input_raw(dpm) || dpm > host)
 		return -ESTALE;
 	if (adopt) {
 		int max_ma = voltage == NC_LOWER_PROFILE_MV ? NC_MAX_8696_MA :
@@ -96,9 +138,12 @@ static int settings(struct nc_controller *c, bool adopt)
 			c->voltage_ceiling = NC_LOWER_PROFILE_MV;
 		c->voltage = voltage;
 		c->input_raw = host;
+		c->input_dpm_raw = dpm;
 		c->target = target;
 	} else if (voltage != c->voltage || host != c->input_raw || target != c->target) {
 		return -ESTALE;
+	} else {
+		c->input_dpm_raw = dpm;
 	}
 	return 0;
 }
@@ -114,8 +159,10 @@ int nc_init(struct nc_controller *c, const struct nc_ops *ops, void *ctx)
 int nc_read_pd(struct nc_controller *c, struct nc_pd *pd)
 {
 	u8 caps[32], req[8];
-	u32 end, lp, rdo, value;
-	int count, i, wanted, index;
+	u32 end, lp, rdo, value, best_pdo = 0;
+	int count, i, index, pdo_ma, rdo_ma, cur_lim;
+	int best_index = 0, best_mv = 0, best_ma = 0, best_lim = 0;
+	u64 cur_uw, best_uw = 0;
 	unsigned int header, rh;
 	memset(pd, 0, sizeof(*pd));
 	TRY(pd_word(c, 0x20, &pd->state));
@@ -143,25 +190,78 @@ int nc_read_pd(struct nc_controller *c, struct nc_pd *pd)
 	if (value >> 30)
 		return -EPROTO;
 	pd->mv = ((value >> 10) & 1023) * 50;
-	pd->ma = ((rdo >> 10) & 1023) * 10;
-	pd->index = index;
-	if (pd->ma != 3000 || (pd->mv != 5000 && pd->mv != 12000 && pd->mv != 15000))
+	pdo_ma = (value & 1023) * 10;
+	rdo_ma = ((rdo >> 10) & 1023) * 10;
+	if (rdo_ma > pdo_ma)
+		return -EPROTO;
+	if (pd->mv < 4500 || pd->mv > 20000 || pdo_ma < 500 || pdo_ma > 5000 ||
+	    rdo_ma < 500 || rdo_ma > 5000)
 		return -ERANGE;
-	for (wanted = 12000; wanted <= 15000; wanted += 3000) {
-		if (pd->mv != 5000 && pd->mv != wanted)
+	pd->ma = rdo_ma;
+	pd->index = index;
+	for (i = 1; i <= count; i++) {
+		u32 p = le32(caps + 4 * i);
+		int cand_mv, cand_ma, cand_lim;
+		u64 cand_uw;
+
+		if (p >> 30)
 			continue;
-		for (i = 1; i <= count; i++) {
-			value = le32(caps + 4 * i);
-			if (!(value >> 30) && ((value >> 10) & 1023) * 50 == (u32)wanted && (value & 1023) == 300) {
-				pd->pdo = value; pd->wanted_mv = wanted; pd->wanted_index = i;
-				if (pd->mv != 5000 && index != i)
-					return -EPROTO;
-				pd->ready = true;
-				return 0;
-			}
+		cand_mv = ((p >> 10) & 1023) * 50;
+		cand_ma = (p & 1023) * 10;
+		cand_lim = nc_pd_limit_ma(cand_mv, cand_ma);
+		if (!cand_lim)
+			continue;
+		cand_uw = (u64)cand_mv * (u64)cand_lim;
+		if (cand_uw > best_uw) {
+			best_uw = cand_uw;
+			best_index = i;
+			best_pdo = p;
+			best_mv = cand_mv;
+			best_ma = cand_ma;
+			best_lim = cand_lim;
 		}
 	}
-	return -ERANGE;
+	/* Conservative policy: never adopt > 15 V. Force step-down to <= 15 V
+	 * at zero charge current, or reject if no <= 15 V Fixed PDO exists.
+	 */
+	if (pd->mv > 15000) {
+		if (!best_index)
+			return -ERANGE;
+		pd->pdo = best_pdo;
+		pd->wanted_index = best_index;
+		pd->wanted_mv = best_mv;
+		pd->wanted_ma = best_ma;
+		pd->wanted_limit_ma = best_lim;
+		pd->wanted_mw = (int)(best_uw / 1000U);
+		pd->needs_select = true;
+		pd->ready = true;
+		return 0;
+	}
+	cur_lim = nc_pd_limit_ma(pd->mv, pd->ma);
+	if (!cur_lim)
+		return -ERANGE;
+	cur_uw = (u64)pd->mv * (u64)cur_lim;
+	pd->limit_ma = cur_lim;
+	pd->effective_mw = (int)(cur_uw / 1000U);
+	if (pd->mv <= 5000 && best_index && best_index != index && best_uw > cur_uw) {
+		pd->pdo = best_pdo;
+		pd->wanted_index = best_index;
+		pd->wanted_mv = best_mv;
+		pd->wanted_ma = best_ma;
+		pd->wanted_limit_ma = best_lim;
+		pd->wanted_mw = (int)(best_uw / 1000U);
+		pd->needs_select = true;
+	} else {
+		pd->pdo = value;
+		pd->wanted_index = index;
+		pd->wanted_mv = pd->mv;
+		pd->wanted_ma = pd->ma;
+		pd->wanted_limit_ma = cur_lim;
+		pd->wanted_mw = pd->effective_mw;
+		pd->needs_select = false;
+	}
+	pd->ready = true;
+	return 0;
 }
 static int link_failure(struct nc_controller *c, const char *check,
 			const struct nc_pd *pd, int ac, int sw)
@@ -181,8 +281,9 @@ static int same_pd(struct nc_controller *c, int mv)
 	if (c->ops->check_peer)
 		TRY(c->ops->check_peer(c->ctx));
 	TRY(nc_read_pd(c, &pd));
-	return pd.ready && pd.mv == mv && pd.pdo == c->pd.pdo &&
-		pd.wanted_index == c->pd.wanted_index ? 0 :
+	return pd.ready && pd.mv == mv && pd.ma == c->pd.ma &&
+		pd.pdo == c->pd.pdo && pd.wanted_index == c->pd.wanted_index &&
+		pd.needs_select == c->pd.needs_select ? 0 :
 		link_failure(c, "contract-recheck", &pd, -1, -1);
 }
 static int switches(struct nc_controller *c)
@@ -194,6 +295,23 @@ static int switches(struct nc_controller *c)
 	TRY(c->ops->pd_read(c->ctx, 0x14, result, sizeof(result)));
 	return !result[0] && result[1] <= 1 ? result[1] : -EPROTO;
 }
+int nc_query_switches(struct nc_controller *c)
+{
+	return switches(c);
+}
+int nc_set_consumer(struct nc_controller *c, bool on)
+{
+	const u8 cmd[] = {0, 0x10, 3, 0x91, 0, on ? 1 : 0, 0, on ? 2 : 0};
+	int sw;
+
+	if (c->target)
+		return -EBUSY;
+	TRY(c->ops->pd_write(c->ctx, cmd, sizeof(cmd)));
+	c->ops->delay(c->ctx, 50);
+	sw = switches(c);
+	TRY(sw);
+	return sw == (on ? 1 : 0) ? 0 : -EIO;
+}
 static int present(struct nc_controller *c)
 {
 	int value = bq(c, 0x20);
@@ -202,29 +320,59 @@ static int present(struct nc_controller *c)
 		return -EIO;
 	return !!(value & 0x8000);
 }
+int nc_ac_present(struct nc_controller *c)
+{
+	return present(c);
+}
+int nc_select_pd_port(struct nc_controller *c, u8 index)
+{
+	u8 select[] = {0, 0x10, 3, 3, index};
+	const u8 enter[] = {0, 0x10, 3, 2, 19};
+	int sw;
+
+	if (index < 1 || index > 7)
+		return -EINVAL;
+	sw = switches(c);
+	TRY(sw);
+	if (sw)
+		return -EBUSY;
+	TRY(c->ops->pd_write(c->ctx, select, sizeof(select)));
+	return c->ops->pd_write(c->ctx, enter, sizeof(enter));
+}
+int nc_handoff_port(struct nc_controller *c)
+{
+	TRY(nc_stop(c));
+	memset(&c->pd, 0, sizeof(c->pd));
+	c->adopted = c->requested = c->recovering = c->valid = false;
+	c->fault = c->failures = c->good = 0;
+	c->deadline = c->last_write = c->settle_until = 0;
+	c->state = NC_WAIT_INPUT;
+	c->last_tick = c->ops->now(c->ctx);
+	return 0;
+}
 static int setup_input(struct nc_controller *c)
 {
-	const u8 on[] = {0, 0x10, 3, 0x91, 0, 1, 0, 2};
-	int ac, sw, raw = c->input_raw, cap = c->pd.mv == 12000 ? 0x3c00 : 0x2e00;
+	int ac, sw, cap;
+
+	if (c->pd.mv > 15000 || c->pd.needs_select || c->pd.limit_ma < 450)
+		return -ERANGE;
+	cap = nc_bq_input_raw(c->pd.limit_ma);
 	TRY(same_pd(c, c->pd.mv)); TRY(settings(c, false));
 	ac = present(c); sw = switches(c); TRY(ac); TRY(sw);
 	if (ac && !sw)
 		return -EBUSY;
-	if (raw == 0x0900 || raw == 0x4100 || raw > cap)
-		raw = cap;
-	if (raw != c->input_raw) {
+	if (cap != c->input_raw) {
+		if (c->target)
+			return -EBUSY;
 		TRY(same_pd(c, c->pd.mv));
-		TRY(write_checked(c, 0x3f, raw));
+		TRY(write_checked(c, 0x3f, cap));
 		c->ops->delay(c->ctx, 50);
-		c->input_raw = raw;
+		c->input_raw = cap;
 		TRY(settings(c, false));
 	}
 	if (!sw) {
 		TRY(same_pd(c, c->pd.mv));
-		TRY(c->ops->pd_write(c->ctx, on, sizeof(on)));
-		c->ops->delay(c->ctx, 50);
-		if (switches(c) != 1)
-			return -EIO;
+		TRY(nc_set_consumer(c, true));
 	}
 	c->adopted = true;
 	c->settle_until = c->ops->now(c->ctx) + 4000;
@@ -234,11 +382,13 @@ static int select_pd(struct nc_controller *c)
 {
 	u8 select[] = {0, 0x10, 3, 3, c->pd.wanted_index};
 	const u8 enter[] = {0, 0x10, 3, 2, 19};
-	TRY(same_pd(c, 5000)); TRY(settings(c, false));
+	if (!c->pd.needs_select || c->pd.wanted_index < 1 || c->pd.wanted_index > 7)
+		return -EINVAL;
+	TRY(same_pd(c, c->pd.mv)); TRY(settings(c, false));
 	if (c->target)
 		return -EBUSY;
 	TRY(c->ops->pd_write(c->ctx, select, sizeof(select)));
-	TRY(same_pd(c, 5000));
+	TRY(same_pd(c, c->pd.mv));
 	if (bq(c, 0x14) != 0)
 		return -ESTALE;
 	return c->ops->pd_write(c->ctx, enter, sizeof(enter));
@@ -386,8 +536,13 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 	c->last_pd_error = ret;
 	if (!ret && pd.detached)
 		return detached(c);
-	if (c->fault)
+	if (c->fault) {
+		if (!c->sleeping &&
+		    (quiet_pd(ret) || unattached_source(ret, &pd)) &&
+		    !nc_release_input(c))
+			return 0;
 		return c->fault;
+	}
 	if (c->sleeping && c->adopted && quiet_pd(ret))
 		return sleep_offline(c, ret);
 	if (!c->adopted && !c->deadline &&
@@ -417,13 +572,30 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		if (now - c->good_at < 5000) { c->state = NC_RECOVERY; return 0; }
 		c->recovering = false; c->failures = c->good = 0; c->last_write = 0;
 	}
-	if ((c->adopted || c->requested) && (pd.pdo != c->pd.pdo || pd.wanted_index != c->pd.wanted_index ||
-	    (c->adopted && pd.mv != c->pd.mv)))
+	if (c->adopted && (pd.pdo != c->pd.pdo || pd.wanted_index != c->pd.wanted_index ||
+	    pd.mv != c->pd.mv || pd.ma != c->pd.ma || pd.needs_select)) {
+		if (c->sleeping)
+			return -ESTALE;
+		TRY(nc_stop(c));
+		c->adopted = c->requested = c->valid = false;
+		c->deadline = c->last_write = 0;
+		c->pd = pd;
+		if (pd.needs_select) {
+			c->deadline = now + 10000;
+			c->state = NC_NEGOTIATING;
+			return 0;
+		}
+		TRY(settings(c, true));
+		TRY(setup_input(c));
+		c->state = NC_SETTLING;
+		return 0;
+	}
+	if (c->requested && (pd.pdo != c->pd.pdo || pd.wanted_index != c->pd.wanted_index))
 		return -ESTALE;
 	c->pd = pd;
 	if (!c->adopted) {
 		TRY(settings(c, true)); TRY(nc_stop(c));
-		if (pd.mv == 5000) {
+		if (pd.needs_select) {
 			if (!c->deadline) c->deadline = now + 10000;
 			if (now >= c->deadline) return -ETIMEDOUT;
 			if (!c->requested && now >= c->deadline - 8000) {

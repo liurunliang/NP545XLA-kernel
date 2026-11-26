@@ -43,8 +43,9 @@ struct nc_policy {
 };
 struct nc_pd {
 	u32 state, pdo;
-	int mv, ma, index, wanted_mv, wanted_index;
-	bool detached, ready;
+	int mv, ma, index, limit_ma, effective_mw;
+	int wanted_mv, wanted_ma, wanted_index, wanted_limit_ma, wanted_mw;
+	bool detached, ready, needs_select;
 };
 struct nc_link_failure {
 	const char *check;
@@ -71,7 +72,7 @@ struct nc_controller {
 	struct nc_pd pd;
 	struct nc_link_failure link_failure;
 	enum nc_state state;
-	int limit, target, voltage, input_raw, fault, stop_error, failures, good;
+	int limit, target, voltage, input_raw, input_dpm_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
 	bool verify_input_only; /* Bring-up: permit PD and path verification at zero pack current. */
@@ -83,7 +84,14 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	      int limit, int ceiling_mv, int *voltage_mv, enum nc_state *state);
 void nc_policy_pause(struct nc_policy *p, u64 now);
 const char *nc_state_name(enum nc_state state);
+int nc_pd_limit_ma(int mv, int ma);
+int nc_bq_input_raw(int ma);
 int nc_read_pd(struct nc_controller *c, struct nc_pd *pd);
+int nc_query_switches(struct nc_controller *c);
+int nc_set_consumer(struct nc_controller *c, bool on);
+int nc_ac_present(struct nc_controller *c);
+int nc_select_pd_port(struct nc_controller *c, u8 index);
+int nc_handoff_port(struct nc_controller *c);
 int nc_ack(struct nc_controller *c, bool *detached);
 int nc_init(struct nc_controller *c, const struct nc_ops *ops, void *ctx);
 int nc_step(struct nc_controller *c, bool detached);
