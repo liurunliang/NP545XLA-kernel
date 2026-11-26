@@ -23,7 +23,22 @@ module_param(declined, uint, 0444);
 module_param(errors, uint, 0444);
 static struct platform_device *board;
 static struct rtc_device *rtc;
-static bool registered;
+static bool registered, pm_nb_registered;
+
+static int pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	if (action == PM_SUSPEND_PREPARE) {
+		if (scenario == 12)
+			pm_wakeup_event(&board->dev, 50);
+		else if (scenario == 13)
+			pm_stay_awake(&board->dev);
+	} else if (action == PM_POST_SUSPEND) {
+		pm_relax(&board->dev);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block pm_nb = { .notifier_call = pm_notify };
 
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
 /* PL031 supplies a real externally delivered IRQ in QEMU. Its one-shot
@@ -155,7 +170,7 @@ static int __init start(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 11)
+	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 13)
 		return -ENODEV;
 	rtc = rtc_class_open("rtc0");
 	if (!rtc)
@@ -168,8 +183,16 @@ static int __init start(void)
 		ret = PTR_ERR(board);
 		goto unregister;
 	}
+	if (scenario >= 12) {
+		ret = register_pm_notifier(&pm_nb);
+		if (ret) {
+			platform_device_unregister(board);
+			goto unregister;
+		}
+		pm_nb_registered = true;
+	}
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
-	if (scenario >= 7) {
+	if (scenario >= 7 && scenario <= 11) {
 		ops.input_dev = rtc->dev.parent;
 		ops.input_irq = of_irq_get(rtc->dev.parent->of_node, 0);
 		ops.watch_input = watch_input;
@@ -178,7 +201,7 @@ static int __init start(void)
 	}
 #endif
 #ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
-	if (scenario >= 10) {
+	if (scenario >= 10 && scenario <= 11) {
 		int external_irq = ops.input_irq;
 
 		/* The unused first line must not match the external PL031 IRQ. */
@@ -188,6 +211,10 @@ static int __init start(void)
 #endif
 		ret = s2idle_register_maintenance(&ops);
 	if (ret) {
+		if (pm_nb_registered) {
+			unregister_pm_notifier(&pm_nb);
+			pm_nb_registered = false;
+		}
 		platform_device_unregister(board);
 		goto unregister;
 	}
@@ -203,6 +230,10 @@ static void __exit stop(void)
 {
 	if (registered)
 		s2idle_unregister_maintenance(&ops);
+	if (pm_nb_registered) {
+		unregister_pm_notifier(&pm_nb);
+		pm_nb_registered = false;
+	}
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
 	if (scenario == 9)
 		rtc_alarm_irq_enable(rtc, 0);

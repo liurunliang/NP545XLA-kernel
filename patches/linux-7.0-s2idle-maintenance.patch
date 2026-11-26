@@ -223,49 +223,37 @@
  	suspend_test_start();
  	dpm_resume_end(PMSG_RESUME);
  	suspend_test_finish("resume devices");
-@@ -576,6 +725,7 @@
- static int enter_state(suspend_state_t state)
- {
- 	int error;
-+	bool maintenance_events = false;
- 
- 	trace_suspend_resume(TPS("suspend_enter"), state, true);
- 	if (state == PM_SUSPEND_TO_IDLE) {
-@@ -591,6 +741,12 @@
- 	if (!mutex_trylock(&system_transition_mutex))
- 		return -EBUSY;
+@@ -613,6 +762,12 @@
+ 	if (suspend_test(TEST_FREEZER))
+ 		goto Finish;
  
 +	if (state == PM_SUSPEND_TO_IDLE && maintenance_ops) {
 +		error = pm_maintenance_enable_events();
 +		if (error < 0)
-+			goto Unlock;
-+		maintenance_events = error > 0;
++			goto Finish;
 +	}
- 	if (state == PM_SUSPEND_TO_IDLE)
- 		s2idle_begin();
- 
-@@ -619,9 +775,12 @@
- 
-  Finish:
- 	events_check_enabled = false;
-+	maintenance_events = false;
- 	pm_pr_dbg("Finishing wakeup.\n");
- 	suspend_finish();
-  Unlock:
-+	if (maintenance_events)
-+		events_check_enabled = false;
- 	mutex_unlock(&system_transition_mutex);
- 	return error;
- }
++
+ 	trace_suspend_resume(TPS("suspend_enter"), state, false);
+ 	pm_pr_dbg("Suspending system (%s)\n", mem_sleep_labels[state]);
+ 	error = suspend_devices_and_enter(state);
 --- a/drivers/base/power/wakeup.c
 +++ b/drivers/base/power/wakeup.c
-@@ -892,6 +892,107 @@
+@@ -892,6 +892,139 @@
  }
  EXPORT_SYMBOL_GPL(pm_wakeup_pending);
  
++static bool maintenance_events_idle(void)
++{
++	unsigned int count, inpr;
++
++	split_counters(&count, &inpr);
++	return inpr == 0;
++}
++
 +/* Ordinary systemd sleep writes /sys/power/state without saving wakeup_count.
-+ * Establish a baseline before freezing only when userspace has not provided
-+ * one. Preserve an existing count, including any pending event against it.
++ * Establish a baseline after freezing userspace only when userspace has not
++ * provided one. Wait briefly for a transient in-progress event to complete,
++ * and preserve any caller-provided count.
 + */
 +int pm_maintenance_enable_events(void)
 +{
@@ -276,15 +264,38 @@
 +	raw_spin_lock_irqsave(&events_lock, flags);
 +	if (!events_check_enabled) {
 +		split_counters(&count, &inpr);
-+		if (inpr) {
-+			ret = -EBUSY;
-+		} else {
++		if (!inpr) {
 +			saved_count = count;
 +			events_check_enabled = true;
 +			ret = 1;
++		} else {
++			ret = -EBUSY;
 +		}
 +	}
 +	raw_spin_unlock_irqrestore(&events_lock, flags);
++	if (ret != -EBUSY)
++		return ret;
++
++	wait_event_timeout(wakeup_count_wait_queue,
++			   maintenance_events_idle(),
++			   msecs_to_jiffies(200));
++
++	raw_spin_lock_irqsave(&events_lock, flags);
++	if (!events_check_enabled) {
++		split_counters(&count, &inpr);
++		if (!inpr) {
++			saved_count = count;
++			events_check_enabled = true;
++			ret = 1;
++		} else {
++			ret = -EBUSY;
++		}
++	} else {
++		ret = 0;
++	}
++	raw_spin_unlock_irqrestore(&events_lock, flags);
++	if (ret == -EBUSY)
++		pm_print_active_wakeup_sources();
 +	return ret;
 +}
 +

@@ -26,21 +26,31 @@ set -e
 r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
 echo s2idle > /sys/power/mem_sleep
-for scenario in 0 1 2 3 4 5 6 @INPUT@; do
+for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13; do
     insmod /test.ko scenario="$scenario"
     p=/sys/module/np545_sleep_pm_test/parameters
     # Cover ordinary systemd-style direct state writes and pre-saved counts.
-    if [ $((scenario % 2)) = 1 ]; then
+    if [ "$scenario" -lt 12 ] && [ $((scenario % 2)) = 1 ]; then
         count=$(cat /sys/power/wakeup_count)
         echo "$count" > /sys/power/wakeup_count
     fi
-    if [ "$scenario" -ge 7 ]; then
+    if [ "$scenario" -ge 7 ] && [ "$scenario" -le 11 ]; then
         # The external PL031 interrupt stands in for the physical cable edge.
         echo +3 > "$r/wakealarm"
     fi
     echo "NS_PM_ENTER scenario=$scenario"
+    if [ "$scenario" = 13 ]; then
+        if echo mem > /sys/power/state; then fail expected_ebusy; fi
+        [ "$(cat "$p/begins")" = 0 ] || fail ebusy_began
+        [ "$(cat "$p/suspends")" = 0 ] || fail ebusy_suspended
+        [ "$(cat "$p/cycles")" = 0 ] || fail ebusy_cycled
+        [ "$(cat "$p/errors")" = 0 ] || fail ebusy_errors
+        echo "NS_PM_OK scenario=$scenario cycles=0"
+        rmmod np545_sleep_pm_test
+        continue
+    fi
     echo mem > /sys/power/state
-    if [ "$scenario" -lt 7 ]; then
+    if [ "$scenario" -lt 7 ] || [ "$scenario" = 12 ]; then
         [ "$(cat "$p/begins")" = 1 ] || fail "begin scenario=$scenario"
     else
         [ "$(cat "$p/begins")" = 0 ] || fail idle_started_rtc
@@ -55,7 +65,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@; do
     [ "$(cat "$p/declined")" = 0 ] || fail unexpected_decline
     [ "$(cat "$p/errors")" = 0 ] || fail callback_order
     case "$scenario" in
-        0) want=3; early=3;;
+        0|12) want=3; early=3;;
         3|4) want=1; early=1;;
         7|10) want=1; early=2;;
         9) want=2; early=4;;
@@ -107,6 +117,7 @@ def main():
             expected.extend([('7','1'), ('8','0'), ('9','2')])
         if a.dual_input:
             expected.extend([('10','1'), ('11','0')])
+        expected.extend([('12','3'), ('13','0')])
         assert results == expected, results
         assert trace.count('PM: suspend entry (s2idle)') == len(expected)
         assert trace.count('PM: suspend exit') == len(expected)
