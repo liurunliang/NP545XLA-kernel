@@ -67,7 +67,7 @@
 没有额外注释；适配 GRUB 的警告注释后重测通过，交付启动器未因此修改。
 
 构建、原 EFI、systemd 生成器输出与 QEMU 记录位于
-`output/passive-charge-20261112/`。实现提交为 `9686bc6`。
+`output/passive-charge-20261112/`。实现提交为 `281cd74`。
 
 ### 真机安装及首次启动
 
