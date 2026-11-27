@@ -15,16 +15,16 @@
   * It never permits clearing another IRQ, pending event or simultaneous wake.
 --- a/kernel/power/suspend.c
 +++ b/kernel/power/suspend.c
-@@ -68,6 +68,8 @@
- static int maintenance_irq;
+@@ -70,6 +70,8 @@
  static bool watching_input, parked_input;
+ static unsigned int input_rearms;
  static struct pm_maintenance_wakeup input_wakeup;
 +static int secondary_input_irq;
 +static bool (*input_attached_irq)(void *data, int irq, bool armed);
  
  static void maintenance_alarm(struct rtc_device *rtc)
  {
-@@ -137,19 +139,41 @@
+@@ -140,19 +142,41 @@
  	return maintenance_ops->end(maintenance_ops->data, false);
  }
  
@@ -69,7 +69,7 @@
  			return true;
  		maintenance_cancel();
  		if (pm_wakeup_pending())
-@@ -184,7 +208,8 @@
+@@ -193,7 +217,8 @@
  	maintenance_ops->end(maintenance_ops->data, true);
  }
  
@@ -79,7 +79,7 @@
  {
  	struct rtc_device *rtc;
  	unsigned int flags;
-@@ -193,7 +218,7 @@
+@@ -202,7 +227,7 @@
  	if (!ops || !ops->begin || !ops->again || !ops->end || !ops->rtc_name ||
  	    ops->period_seconds < 2 || ops->period_seconds > 30)
  		return -EINVAL;
@@ -88,7 +88,7 @@
  				 !ops->input_dev || ops->input_irq <= 0))
  		return -EINVAL;
  	flags = lock_system_sleep();
-@@ -216,12 +241,28 @@
+@@ -225,12 +250,28 @@
  	maintenance_rtc = rtc;
  	maintenance_irq = irq;
  	rtc_timer_init(&maintenance_timer, maintenance_alarm, rtc);
@@ -117,7 +117,7 @@
  
  void s2idle_unregister_maintenance(const struct s2idle_maintenance_ops *ops)
  {
-@@ -230,6 +271,8 @@
+@@ -239,6 +280,8 @@
  	if (maintenance_ops == ops) {
  		maintenance_cancel();
  		maintenance_ops = NULL;

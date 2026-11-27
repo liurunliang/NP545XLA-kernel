@@ -26,7 +26,7 @@ set -e
 r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
 echo s2idle > /sys/power/mem_sleep
-for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13; do
+for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13 @REARM@; do
     insmod /test.ko scenario="$scenario"
     p=/sys/module/np545_sleep_pm_test/parameters
     # Cover ordinary systemd-style direct state writes and pre-saved counts.
@@ -34,7 +34,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13; do
         count=$(cat /sys/power/wakeup_count)
         echo "$count" > /sys/power/wakeup_count
     fi
-    if [ "$scenario" -ge 7 ] && [ "$scenario" -le 11 ]; then
+    if ([ "$scenario" -ge 7 ] && [ "$scenario" -le 11 ]) || [ "$scenario" = 14 ]; then
         # The external PL031 interrupt stands in for the physical cable edge.
         echo +3 > "$r/wakealarm"
     fi
@@ -56,7 +56,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13; do
         [ "$(cat "$p/begins")" = 0 ] || fail idle_started_rtc
         expected=0
         case "$scenario" in 7|10) expected=1;; esac
-        [ "$scenario" != 9 ] || expected=2
+        [ "$scenario" != 9 ] && [ "$scenario" != 14 ] || expected=2
         [ "$(cat "$p/attachments")" = "$expected" ] || fail input_attribution
     fi
     [ "$(cat "$p/suspends")" = 1 ] || fail normal_suspend_repeated
@@ -69,6 +69,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13; do
         3|4) want=1; early=1;;
         7|10) want=1; early=2;;
         9) want=2; early=4;;
+        14) want=1; early=3;;
         *) want=0; early=1;;
     esac
     [ "$(cat "$p/cycles")" = "$want" ] || fail "cycles scenario=$scenario got=$(cat "$p/cycles")"
@@ -91,8 +92,10 @@ def main():
     p.add_argument('--qemu', default='qemu-system-aarch64')
     p.add_argument('--input-wake', action='store_true')
     p.add_argument('--dual-input', action='store_true')
+    p.add_argument('--input-rearm', action='store_true')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=False)
     cpio.INIT = INIT.replace('@INPUT@', '7 8 9 10 11' if a.dual_input else '7 8 9' if a.input_wake else '')
+    cpio.INIT = cpio.INIT.replace('@REARM@', '14' if a.input_rearm else '')
     ramdisk = a.output.resolve()/'test.cpio'
     ramdisk.write_bytes(cpio.archive({'bin/busybox': a.busybox, 'test.ko': a.module}))
     serial = a.output.resolve()/'serial.log'
@@ -118,6 +121,8 @@ def main():
         if a.dual_input:
             expected.extend([('10','1'), ('11','0')])
         expected.extend([('12','3'), ('13','0')])
+        if a.input_rearm:
+            expected.append(('14','1'))
         assert results == expected, results
         assert trace.count('PM: suspend entry (s2idle)') == len(expected)
         assert trace.count('PM: suspend exit') == len(expected)

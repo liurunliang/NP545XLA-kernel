@@ -21,16 +21,18 @@
  	int (*end)(void *data, bool resuming);
 --- a/kernel/power/suspend.c
 +++ b/kernel/power/suspend.c
-@@ -66,6 +66,8 @@
+@@ -66,6 +66,10 @@
  static struct pm_maintenance_wakeup maintenance_wakeup;
  static atomic_t maintenance_fired;
  static int maintenance_irq;
++#define S2IDLE_INPUT_REARMS 4
 +static bool watching_input, parked_input;
++static unsigned int input_rearms;
 +static struct pm_maintenance_wakeup input_wakeup;
  
  static void maintenance_alarm(struct rtc_device *rtc)
  {
-@@ -109,8 +111,25 @@
+@@ -109,8 +113,26 @@
  	return true;
  }
  
@@ -51,12 +53,13 @@
  {
 +	int ret = maintenance_watch_input();
 +
++	input_rearms = 0;
 +	if (ret)
 +		return ret;
  	if (maintenance_arm() && maintenance_ops->begin(maintenance_ops->data))
  		return true;
  	maintenance_cancel();
-@@ -120,6 +139,27 @@
+@@ -120,6 +142,32 @@
  
  static bool maintenance_again(void)
  {
@@ -75,6 +78,11 @@
 +		maintenance_cancel();
 +		if (pm_wakeup_pending())
 +			return false;
++		if (input_rearms < S2IDLE_INPUT_REARMS) {
++			input_rearms++;
++			if (maintenance_watch_input() > 0)
++				return true;
++		}
 +		/* After a diagnostic wake or failed negotiation, leave the RTC
 +		 * idle. User wake sources still take the normal resume path.
 +		 */
@@ -84,7 +92,7 @@
  	/* Drain the real RTC handler and its core work before inspecting counts.
  	 * No unrelated wake source or already queued RTC client is consumed.
  	 */
-@@ -129,12 +169,17 @@
+@@ -129,12 +177,18 @@
  	    !pm_maintenance_consume(&maintenance_wakeup))
  		return false;
  	if (!maintenance_ops->again(maintenance_ops->data))
@@ -100,10 +108,11 @@
 +		watching_input = false;
 +	}
 +	parked_input = false;
++	input_rearms = 0;
  	maintenance_cancel();
  	maintenance_ops->end(maintenance_ops->data, true);
  }
-@@ -148,6 +193,9 @@
+@@ -148,6 +202,9 @@
  	if (!ops || !ops->begin || !ops->again || !ops->end || !ops->rtc_name ||
  	    ops->period_seconds < 2 || ops->period_seconds > 30)
  		return -EINVAL;

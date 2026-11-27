@@ -53,7 +53,7 @@ static int watch_input(void *data)
 	struct rtc_wkalrm cable = { .enabled = 1 };
 
 	if (watches) {
-		if (scenario != 9 || watches != 1)
+		if ((scenario != 9 && scenario != 14) || watches != 1)
 			return 0;
 		/* The simulated second cable edge is an independent one-shot
 		 * outside the coordinator, after its maintenance timer expired.
@@ -79,6 +79,8 @@ static bool attached(void *data, bool armed)
 	attachments++;
 	if (!armed || early != attachments + cycles || resumes)
 		errors++;
+	if (scenario == 14 && attachments == 1)
+		return false;
 	return armed;
 }
 #endif
@@ -109,7 +111,7 @@ static bool again(void *data)
 		pm_system_wakeup();
 	if (scenario == 4)
 		pm_wakeup_event(&board->dev, 0);
-	return scenario != 7 && scenario != 9 && scenario != 10 && cycles < 3;
+	return scenario != 7 && scenario != 9 && scenario != 10 && scenario != 14 && cycles < 3;
 }
 static int end(void *data, bool resuming)
 {
@@ -170,7 +172,7 @@ static int __init start(void)
 {
 	int ret;
 
-	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 13)
+	if (!of_machine_is_compatible("linux,dummy-virt") || scenario > 14)
 		return -ENODEV;
 	rtc = rtc_class_open("rtc0");
 	if (!rtc)
@@ -183,7 +185,7 @@ static int __init start(void)
 		ret = PTR_ERR(board);
 		goto unregister;
 	}
-	if (scenario >= 12) {
+	if (scenario == 12 || scenario == 13) {
 		ret = register_pm_notifier(&pm_nb);
 		if (ret) {
 			platform_device_unregister(board);
@@ -192,7 +194,7 @@ static int __init start(void)
 		pm_nb_registered = true;
 	}
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
-	if (scenario >= 7 && scenario <= 11) {
+	if ((scenario >= 7 && scenario <= 11) || scenario == 14) {
 		ops.input_dev = rtc->dev.parent;
 		ops.input_irq = of_irq_get(rtc->dev.parent->of_node, 0);
 		ops.watch_input = watch_input;
@@ -235,7 +237,7 @@ static void __exit stop(void)
 		pm_nb_registered = false;
 	}
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
-	if (scenario == 9)
+	if (scenario == 9 || scenario == 14)
 		rtc_alarm_irq_enable(rtc, 0);
 #endif
 	platform_device_unregister(board);
