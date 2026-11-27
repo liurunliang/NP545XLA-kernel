@@ -164,7 +164,7 @@ static void run_tests(void)
 	c.limit=80;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_LIMIT);
 	f.sample.capacity=75;CHECK(!step(&f,&c,1000));for(i=0;i<30;i++) CHECK(!step(&f,&c,1000));CHECK(c.target==NC_MAX_MA);
 	setup(&f,&c,12000);f.sample.flags=0x0280;f.sample.capacity=5;CHECK(!step(&f,&c,0));CHECK(c.target==NC_MAX_MA);
-	f.sample.temp=401;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_THERMAL);
+	f.sample.temp=451;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_THERMAL);
 	/* OEM JEITA derating, precharge and thermal hysteresis. */
 	setup(&f,&c,12000);f.sample.voltage_mv=6199;
 	CHECK(!step(&f,&c,0));CHECK(c.target==NC_LOW_MA && c.state==NC_PRECHARGE);
@@ -187,7 +187,7 @@ static void run_tests(void)
 	f.sample.temp=160;CHECK(!step(&f,&c,1000));for(i=0;i<30;i++) CHECK(!step(&f,&c,1000));
 	CHECK(c.target==NC_COOL_MA && c.state==NC_COOL);
 	f.sample.temp=200;CHECK(!step(&f,&c,1000));CHECK(c.target==NC_MAX_MA && c.state==NC_CHARGING);
-	f.sample.temp=401;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_THERMAL);
+	f.sample.temp=451;CHECK(!step(&f,&c,1000));CHECK(!c.target && c.state==NC_THERMAL);
 	f.sample.temp=345;CHECK(!step(&f,&c,1000));for(i=0;i<30;i++) CHECK(!step(&f,&c,1000));
 	CHECK(c.target==NC_WARM_MA && c.state==NC_WARM);
 	f.sample.temp=330;CHECK(!step(&f,&c,1000));CHECK(c.target==NC_MAX_MA && c.state==NC_CHARGING);
@@ -394,14 +394,14 @@ static void sleep_tests(void)
 	f.sample.capacity = 75;
 	for (i = 0; i < 2; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); }
 	CHECK(c.target == NC_MAX_MA);
-	f.sample.temp = 401; f.now += NC_SLEEP_INTERVAL_MS;
+	f.sample.temp = 451; f.now += NC_SLEEP_INTERVAL_MS;
 	CHECK(!nc_sleep_service(&c, false)); CHECK(!c.target && c.state == NC_THERMAL);
 	f.sample.temp = 290;
 	for (i = 0; i < 2; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); }
 	CHECK(c.target == NC_MAX_MA);
 	CHECK(!nc_suspend(&c)); CHECK(!c.sleeping && !c.target);
 
-	/* Deadline miss, time reversal, telemetry fault, input drift, detach and budget. */
+	/* Deadline miss, time reversal, telemetry fault, input drift, detach and bad pack voltage. */
 	for (i = 0; i < 9; i++) {
 		setup(&f, &c, 15000); CHECK(!step(&f, &c, 0)); CHECK(!nc_sleep_prepare(&c));
 		old = f.writes[0x14]; f.now += NC_SLEEP_INTERVAL_MS;
@@ -412,7 +412,7 @@ static void sleep_tests(void)
 		case 3: f.regs[0x3f] = f.regs[0x22] = 0x0900; break;
 		case 4: f.pd_mv = 12000; break;
 		case 5: f.pd_mv = 0; f.sample.current_ma = -800; break;
-		case 6: c.policy.active_ms = 8ULL * 3600 * 1000 - 10000; break;
+		case 6: f.sample.voltage_mv = 4999; break;
 		case 7: f.regs[0x12] = 0; break;
 		case 8: f.sample.duration_ms = 3001; break;
 		}
@@ -464,6 +464,9 @@ static void profile_tests(void)
 	CHECK(!step(&f, &c, 0)); CHECK(c.target == NC_WARM_MA && c.voltage == NC_WARM_MV);
 	CHECK(!nc_sleep_prepare(&c));
 	f.sample.cell_mv[0] = 4100;
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(c.state == NC_WARM && c.target == NC_SWELL_MA && c.voltage == NC_WARM_MV);
+	f.sample.cell_mv[0] = 4203; f.sample.cell_mv[1] = 3897;
 	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
 	CHECK(c.state == NC_CELL_WAIT && !c.target && c.voltage == NC_WARM_MV);
 	for (i = 0; i < 4; i++) {
@@ -627,6 +630,157 @@ static void pd_dynamic_tests(void)
 	CHECK(!step(&f, &c, 1000));
 	CHECK(c.adopted && f.sw == 1 && c.input_raw == 0x3c00 && c.state == NC_FULL && !c.target);
 }
+static void p1_tests(void)
+{
+	struct fake f;
+	struct nc_controller c;
+	int i;
+
+	/* P1-1: High-temp 45.0 C ceiling + 40.0 C hysteresis resume + warm swell 512 mA. */
+	setup(&f, &c, 12000);
+	f.sample.voltage_mv = 8000; f.sample.cell_mv[0] = 4000; f.sample.cell_mv[1] = 4000;
+	f.sample.temp = 420; CHECK(!step(&f, &c, 0));
+	CHECK(c.state == NC_WARM && c.target == NC_WARM_MA && c.voltage == NC_WARM_MV);
+	f.sample.temp = 450; CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_WARM && c.target == NC_WARM_MA);
+	f.sample.temp = 451; CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_THERMAL && !c.target);
+	f.sample.temp = 401; CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_THERMAL && !c.target);
+	f.sample.temp = 400; CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_QUALIFY && !c.target);
+	for (i = 0; i < 30; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_WARM && c.target == NC_WARM_MA && c.voltage == NC_WARM_MV);
+	/* Warm swell (>= 4100 mV, <= 4202 mV) derates to 512 mA. */
+	f.sample.voltage_mv = 8200; f.sample.cell_mv[0] = 4100; f.sample.cell_mv[1] = 4100;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_WARM && c.target == NC_SWELL_MA && c.voltage == NC_WARM_MV);
+
+	/* P1-4a: Normal-band cell OV (> 8760/2 + 50 = 4430 mV) stops; missing cell read keeps charging. */
+	setup(&f, &c, 12000);
+	f.sample.temp = 250; f.sample.voltage_mv = 8400;
+	f.sample.cell_mv[0] = -EIO; f.sample.cell_mv[1] = 0;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	f.sample.cell_mv[0] = 4430; f.sample.cell_mv[1] = 3970;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	f.sample.cell_mv[0] = 4431;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CELL_WAIT && !c.target);
+	f.sample.cell_mv[0] = 4200; f.sample.cell_mv[1] = 4200;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+
+	/* P1-3: Deep-discharge precharge (5000..5999 mV -> 256 mA, strict temp/cell guards, <5000 fault). */
+	setup(&f, &c, 12000);
+	f.sample.voltage_mv = 5500; f.sample.temp = 250;
+	f.sample.cell_mv[0] = 2750; f.sample.cell_mv[1] = 2750;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_PRECHARGE && c.target == NC_DEEP_MA);
+	f.sample.temp = 99; CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_THERMAL && !c.target);
+	f.sample.temp = 351; CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_THERMAL && !c.target);
+	f.sample.temp = 250; f.sample.cell_mv[0] = 2400; f.sample.cell_mv[1] = 3100;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CELL_WAIT && !c.target);
+	f.sample.cell_mv[0] = 2750; f.sample.cell_mv[1] = 2750;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_PRECHARGE && c.target == NC_DEEP_MA);
+	f.sample.voltage_mv = 4999;
+	CHECK(step(&f, &c, 1000) == -EBADMSG && !c.target);
+
+	/* P1-2: 2 h precharge timeout & 18 h main timeout -> non-faulting NC_TIMEOUT, self-heals on SOC -5%. */
+	setup(&f, &c, 12000);
+	f.sample.voltage_mv = 5500; f.sample.temp = 250; f.sample.capacity = 50;
+	f.sample.cell_mv[0] = 2750; f.sample.cell_mv[1] = 2750;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_PRECHARGE && c.target == NC_DEEP_MA);
+	c.policy.precharge_ms = NC_PRECHARGE_TIMEOUT_MS - 500;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_TIMEOUT && !c.target && !c.fault);
+	CHECK(!nc_sleep_prepare(&c));
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(c.state == NC_TIMEOUT && !c.target && !c.fault);
+	f.now += 2000; CHECK(!nc_sleep_finish(&c, false));
+	f.sample.capacity = 46; CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_TIMEOUT && !c.target);
+	f.sample.capacity = 45; CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_QUALIFY && !c.target);
+	for (i = 0; i < 30; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_PRECHARGE && c.target == NC_DEEP_MA && !c.policy.timeout_hold);
+
+	setup(&f, &c, 12000); f.sample.capacity = 60;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	c.policy.active_ms = NC_MAIN_TIMEOUT_MS - 500;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_TIMEOUT && !c.target && !c.fault);
+	f.pd_mv = 0; f.regs[0x20] = 0; f.sample.current_ma = -800;
+	CHECK(!nc_step(&c, true)); CHECK(!c.policy.timeout_hold && !c.policy.active_ms);
+
+	/* P1-4b: Read-only SBS 0x00 PF & 0x90 imbalance 4-sample guard (persists across unplug & works in sleep). */
+	setup(&f, &c, 12000);
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	f.sample.mfr_status = 0x0900;
+	for (i = 0; i < 3; i++) { CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CHARGING && !c.guard.pf); }
+	/* Read error resets bad counter without tripping. */
+	f.sample.mfr_status = -EIO; CHECK(!step(&f, &c, 1000)); CHECK(!c.guard.pf && !c.guard.pf_bad);
+	f.sample.mfr_status = 0x0900;
+	for (i = 0; i < 3; i++) { CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CHARGING && !c.guard.pf); }
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_BATTERY_WAIT && !c.target && !c.fault && c.guard.pf);
+	/* Guard persists across unplug/replug. */
+	f.pd_mv = 0; f.regs[0x20] = 0; f.sample.current_ma = -800;
+	CHECK(!nc_step(&c, true)); CHECK(c.guard.pf);
+	f.pd_mv = 12000; f.regs[0x20] = 0x8000; f.sample.current_ma = 800;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_BATTERY_WAIT && !c.target && c.guard.pf);
+	/* Works in sleep maintenance; 0xffff does not clear; 4 good reads clear it. */
+	CHECK(!nc_sleep_prepare(&c));
+	f.sample.mfr_status = 0xffff; f.now += NC_SLEEP_INTERVAL_MS;
+	CHECK(!nc_sleep_service(&c, false)); CHECK(c.state == NC_BATTERY_WAIT && c.guard.pf && !c.guard.pf_good);
+	f.sample.mfr_status = 0x0000;
+	for (i = 0; i < 3; i++) {
+		f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+		CHECK(c.state == NC_BATTERY_WAIT && c.guard.pf);
+	}
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA && !c.guard.pf);
+	/* Imbalance bit 0x90 bit 1. */
+	f.sample.mfr_aux = 0x0002;
+	for (i = 0; i < 3; i++) { f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false)); CHECK(!c.guard.imb); }
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(c.state == NC_BATTERY_WAIT && !c.target && c.guard.imb);
+	f.now += 2000; CHECK(!nc_sleep_finish(&c, false));
+	f.sample.mfr_aux = 0x0000;
+	for (i = 0; i < 4; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA && !c.guard.imb);
+
+	/* P1-5a: nc_sleep_rearm_input clears pre-adoption input_fault when proven offline, refuses hardware fault. */
+	setup(&f, &c, 12000);
+	f.pd_mv = 0; f.regs[0x20] = 0; f.sample.current_ma = -800;
+	CHECK(!nc_step(&c, true));
+	f.pd_mv = 5000; f.regs[0x20] = 0x8000; f.sample.current_ma = 800; f.accept_pdo = false;
+	CHECK(nc_sleep_attach(&c, true, pending_wake) == -ETIMEDOUT);
+	CHECK(c.fault == -ETIMEDOUT && c.input_fault && !c.adopted);
+	/* AC still present -> refuses rearm. */
+	CHECK(nc_sleep_rearm_input(&c) == 0 && c.fault == -ETIMEDOUT && c.state == NC_FAULT);
+	/* AC=0 but current >= 0 -> refuses rearm. */
+	f.regs[0x20] = 0; f.sample.current_ma = 0;
+	CHECK(nc_sleep_rearm_input(&c) == 0 && c.fault == -ETIMEDOUT && c.state == NC_FAULT);
+	/* Proven offline (AC=0 twice + discharging) -> clears input_fault and arms watch. */
+	f.sample.current_ma = -800;
+	CHECK(nc_sleep_rearm_input(&c) == 1 && !c.fault && !c.input_fault && c.state == NC_WAIT_INPUT);
+	/* Hardware fault (adopted or non-input error) must NOT be cleared. */
+	setup(&f, &c, 15000); CHECK(!step(&f, &c, 0));
+	f.regs[0x12] = 0; CHECK(step(&f, &c, 1000) < 0);
+	CHECK(c.fault && !c.input_fault);
+	f.regs[0x20] = 0; f.sample.current_ma = -800;
+	CHECK(nc_sleep_rearm_input(&c) == 0 && c.fault);
+
+	/* P2-2: Flexible charge limits 50..100 (with 5% hysteresis); reject <50 or >100. */
+	setup(&f, &c, 12000); f.sample.capacity = 64;
+	c.limit = 65; CHECK(!step(&f, &c, 0)); CHECK(c.target == NC_MAX_MA && c.state == NC_CHARGING);
+	f.sample.capacity = 65; CHECK(!step(&f, &c, 1000)); CHECK(!c.target && c.state == NC_LIMIT);
+	f.sample.capacity = 60; CHECK(!step(&f, &c, 1000));
+	for (i = 0; i < 30; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.target == NC_MAX_MA && c.state == NC_CHARGING);
+	c.limit = 50; f.sample.capacity = 49;
+	CHECK(!step(&f, &c, 1000)); /* Limit changed -> hold */
+	f.sample.capacity = 45; CHECK(!step(&f, &c, 1000));
+	for (i = 0; i < 30; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.target == NC_MAX_MA);
+	c.limit = 49; CHECK(step(&f, &c, 1000) == -EINVAL && !c.target);
+	setup(&f, &c, 12000); c.limit = 101;
+	CHECK(step(&f, &c, 0) == -EINVAL && !c.target);
+}
 #ifndef NC_SHARED_TEST
-int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
+int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); p1_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
 #endif

@@ -20,8 +20,8 @@ def command(*args):
 
 def configured_limit():
     value = int(LIMIT.read_text().strip()) if LIMIT.exists() else 100
-    if value not in (80, 100):
-        raise ValueError('charge limit must be 80 or 100')
+    if not 50 <= value <= 100:
+        raise ValueError('charge limit must be between 50 and 100')
     return value
 
 
@@ -39,10 +39,15 @@ def snapshot():
         boottime=time.clock_gettime(time.CLOCK_BOOTTIME),
         control=read(BOARD / 'control_state'),
         input={p: read(SUPPLY / p) for p in ('online', 'status', 'usb_type', 'voltage_max',
-            'current_max', 'input_current_limit', 'constant_charge_current',
-            'constant_charge_voltage', 'charge_control_start_threshold', 'charge_control_end_threshold')},
+            'current_max', 'voltage_now', 'current_now', 'input_current_limit',
+            'constant_charge_current', 'constant_charge_voltage',
+            'charge_control_start_threshold', 'charge_control_end_threshold')},
         battery={p: read(BATTERY / p) for p in ('status', 'capacity', 'current_now', 'voltage_now',
-            'temp', 'charge_now', 'charge_full')})
+            'temp', 'charge_now', 'charge_full', 'cycle_count', 'time_to_empty_now',
+            'time_to_full_now', 'health')})
+    guard = BOARD / 'battery_guard'
+    if guard.exists():
+        row['battery_guard'] = read(guard)
 
     # Older installed modules expose only IC10.
     port = BOARD / 'active_port'
@@ -84,8 +89,8 @@ def stop():
 
 
 def set_limit(value):
-    if value not in (80, 100):
-        raise ValueError('charge limit must be 80 or 100')
+    if not 50 <= value <= 100:
+        raise ValueError('charge limit must be between 50 and 100')
     (SUPPLY / 'charge_control_end_threshold').write_text(str(value) + '\n')
     LIMIT.parent.mkdir(parents=True, exist_ok=True)
     temporary = LIMIT.with_name('.charge-limit.' + str(os.getpid()))
@@ -107,7 +112,7 @@ def summarize(rows):
         zero=sum(v == 0 for v in known),
         charge_delta_uAh=charges[-1] - charges[0] if all(isinstance(v, int) for v in (charges[0], charges[-1])) else None,
         same_boot=len({str(r['boot_id']) for r in rows}) == 1,
-        faults=[r['control'] for r in rows if not isinstance(r['control'], str) or 'fault-latched' in r['control']],
+        faults=[r['control'] for r in rows if not isinstance(r['control'], str) or 'fault-latched' in r['control'] or 'battery-fault-wait' in r['control']],
         physical_test_requires_review=True)
 
 
@@ -134,7 +139,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='action', required=True)
     for action in ('start', 'stop', 'status'): sub.add_parser(action)
-    limit = sub.add_parser('limit'); limit.add_argument('value', type=int, choices=(80, 100))
+    limit = sub.add_parser('limit'); limit.add_argument('value', type=int)
     rec = sub.add_parser('record'); rec.add_argument('--seconds', type=int, default=600)
     rec.add_argument('--output', type=Path, required=True)
     a = p.parse_args()

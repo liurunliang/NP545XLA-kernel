@@ -19,6 +19,9 @@
 #ifdef NP545_S2IDLE_MAINTENANCE
 #include <linux/suspend.h>
 #endif
+#if IS_ENABLED(CONFIG_TYPEC)
+#include <linux/usb/typec.h>
+#endif
 #include <linux/workqueue.h>
 #include <linux/unaligned.h>
 #include "np545_battery.h"
@@ -37,7 +40,13 @@ enum pd_port { IC10, IC19 };
 
 static unsigned int charge_limit = 100;
 module_param(charge_limit, uint, 0444);
-MODULE_PARM_DESC(charge_limit, "Initial charge limit (80 or 100 percent); runtime changes use power_supply");
+MODULE_PARM_DESC(charge_limit, "Initial charge limit (50-100 percent); runtime changes use power_supply");
+
+#define BQ_REG_ADC_VBUS   0x23
+#define BQ_REG_ADC_IIN    0x25
+#define BQ_REG_ADC_OPTION 0x35
+#define BQ_ADC_ONESHOT    0x6050
+#define BQ_ADC_OFF        0x2000
 
 #ifdef NP545_S2IDLE_MAINTENANCE
 /* Diagnostic mode: finish the suspend after the first serviced RTC alarm.
@@ -90,6 +99,16 @@ struct np545_charger {
 	u32 peer_req_pdo;
 	u8 peer_req_index;
 	bool peer_requested;
+	bool adc_valid, adc_pending;
+	int adc_vbus_mv, adc_iin_ma;
+	u64 adc_stamp;
+#if IS_ENABLED(CONFIG_TYPEC)
+	struct mutex tc_lock;
+	struct typec_port *tc_port[2];
+	struct typec_partner *tc_partner[2];
+	bool tc_attached[2];
+	bool tc_pd[2];
+#endif
 };
 
 static struct gpiod_lookup_table gpio_lookup = {
@@ -102,7 +121,7 @@ static struct gpiod_lookup_table gpio_lookup = {
 };
 static bool writeable(struct device *dev, unsigned int reg)
 {
-	return reg == 0x14 || reg == 0x15 || reg == 0x3f;
+	return reg == 0x14 || reg == 0x15 || reg == 0x35 || reg == 0x3f;
 }
 static const struct regmap_config map_config = {
 	.reg_bits = 8, .val_bits = 16, .max_register = 0xff,
@@ -518,10 +537,177 @@ static int awake_step(struct np545_charger *c, bool irq_detach)
 	return nc_step(core, false);
 }
 
+static void adc_disable(struct np545_charger *c, bool force)
+{
+	if (c->map && (force || c->adc_pending || c->adc_valid))
+		regmap_write(c->map, BQ_REG_ADC_OPTION, BQ_ADC_OFF);
+	c->adc_valid = false;
+	c->adc_pending = false;
+	c->adc_vbus_mv = 0;
+	c->adc_iin_ma = 0;
+	c->adc_stamp = 0;
+}
+
+static void adc_poll(struct np545_charger *c)
+{
+	u64 now = clock_ms(c);
+	int opt, vbus, iin;
+
+	if (!c->core.adopted || !c->core.valid || c->core.fault) {
+		adc_disable(c, false);
+		return;
+	}
+	if (c->adc_pending) {
+		opt = read_bq(c, BQ_REG_ADC_OPTION);
+		if (opt < 0) {
+			c->adc_valid = c->adc_pending = false;
+			return;
+		}
+		if (opt & BIT(14))
+			return;
+		vbus = read_bq(c, BQ_REG_ADC_VBUS);
+		iin = read_bq(c, BQ_REG_ADC_IIN);
+		if (vbus < 0 || iin < 0) {
+			c->adc_valid = c->adc_pending = false;
+			return;
+		}
+		vbus = (vbus >> 8) & 0xff;
+		iin = (iin >> 8) & 0xff;
+		c->adc_vbus_mv = vbus ? 3200 + vbus * 64 : 0;
+		c->adc_iin_ma = iin * 50;
+		c->adc_stamp = now;
+		c->adc_valid = true;
+		c->adc_pending = false;
+	}
+	if (!c->adc_pending && (!c->adc_valid || now - c->adc_stamp >= 2000)) {
+		if (write_bq(c, BQ_REG_ADC_OPTION, BQ_ADC_ONESHOT) == 0)
+			c->adc_pending = true;
+		else
+			c->adc_valid = c->adc_pending = false;
+	}
+}
+
+#if IS_ENABLED(CONFIG_TYPEC)
+static void typec_snapshot_locked(struct np545_charger *c, bool attached[2], bool pd[2])
+{
+	enum pd_port peer = c->port == IC10 ? IC19 : IC10;
+
+	attached[0] = attached[1] = false;
+	pd[0] = pd[1] = false;
+	if (c->suspended || c->removing)
+		return;
+	if (c->core.adopted && c->core.valid) {
+		attached[c->port] = true;
+		pd[c->port] = c->core.pd.ready;
+	}
+	if (dual_port && c->peer_seen_ms) {
+		attached[peer] = true;
+		pd[peer] = c->peer_req_pdo != 0;
+	}
+}
+
+static void typec_sync(struct np545_charger *c, const bool attached[2], const bool pd[2])
+{
+	int p;
+
+	mutex_lock(&c->tc_lock);
+	for (p = IC10; p <= IC19; p++) {
+		if (!c->tc_port[p])
+			continue;
+		if (attached[p] == c->tc_attached[p] && pd[p] == c->tc_pd[p])
+			continue;
+		if (attached[p]) {
+			typec_set_pwr_role(c->tc_port[p], TYPEC_SINK);
+			typec_set_data_role(c->tc_port[p], TYPEC_DEVICE);
+			typec_set_pwr_opmode(c->tc_port[p],
+					     pd[p] ? TYPEC_PWR_MODE_PD : TYPEC_PWR_MODE_USB);
+			if (c->tc_partner[p] && pd[p] != c->tc_pd[p]) {
+				typec_unregister_partner(c->tc_partner[p]);
+				c->tc_partner[p] = NULL;
+			}
+			if (!c->tc_partner[p]) {
+				struct typec_partner_desc desc = { .usb_pd = pd[p] };
+				struct typec_partner *partner;
+
+				partner = typec_register_partner(c->tc_port[p], &desc);
+				if (!IS_ERR(partner))
+					c->tc_partner[p] = partner;
+			}
+		} else {
+			if (c->tc_partner[p]) {
+				typec_unregister_partner(c->tc_partner[p]);
+				c->tc_partner[p] = NULL;
+			}
+			typec_set_pwr_opmode(c->tc_port[p], TYPEC_PWR_MODE_USB);
+		}
+		c->tc_attached[p] = attached[p];
+		c->tc_pd[p] = pd[p];
+	}
+	mutex_unlock(&c->tc_lock);
+}
+
+static void typec_cleanup(void *data)
+{
+	struct np545_charger *c = data;
+	int p;
+
+	mutex_lock(&c->tc_lock);
+	for (p = IC10; p <= IC19; p++) {
+		if (c->tc_partner[p]) {
+			typec_unregister_partner(c->tc_partner[p]);
+			c->tc_partner[p] = NULL;
+		}
+		if (c->tc_port[p]) {
+			typec_unregister_port(c->tc_port[p]);
+			c->tc_port[p] = NULL;
+		}
+		c->tc_attached[p] = false;
+		c->tc_pd[p] = false;
+	}
+	mutex_unlock(&c->tc_lock);
+}
+
+static int typec_init(struct np545_charger *c)
+{
+	struct typec_capability cap = {
+		.type = TYPEC_PORT_SNK,
+		.data = TYPEC_PORT_UFP,
+		.revision = USB_TYPEC_REV_1_2,
+		.pd_revision = 0x0300,
+		.prefer_role = TYPEC_NO_PREFERRED_ROLE,
+	};
+	int p, count = dual_port ? 2 : 1, ret;
+
+	mutex_init(&c->tc_lock);
+	ret = devm_add_action_or_reset(c->dev, typec_cleanup, c);
+	if (ret)
+		return ret;
+	for (p = 0; p < count; p++) {
+		c->tc_port[p] = typec_register_port(c->dev, &cap);
+		if (IS_ERR(c->tc_port[p])) {
+			ret = PTR_ERR(c->tc_port[p]);
+			c->tc_port[p] = NULL;
+			return ret;
+		}
+	}
+	return 0;
+}
+#else
+static void typec_snapshot_locked(struct np545_charger *c, bool attached[2], bool pd[2])
+{
+	attached[0] = attached[1] = false;
+	pd[0] = pd[1] = false;
+}
+static void typec_sync(struct np545_charger *c, const bool attached[2], const bool pd[2]) {}
+static void typec_cleanup(void *data) {}
+static int typec_init(struct np545_charger *c) { return 0; }
+#endif
+
 static void poll(struct work_struct *work)
 {
 	struct np545_charger *c = container_of(to_delayed_work(work), struct np545_charger, work);
 	enum nc_state before;
+	bool attached[2], pd[2], sync = false;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -529,19 +715,24 @@ static void poll(struct work_struct *work)
 		goto out;
 	before = c->core.state;
 	ret = awake_step(c, false);
+	adc_poll(c);
 	if (before != c->core.state)
 		dev_info(c->dev, "%s target=%d mA input=%d mV error=%d stop=%d\n",
 			 nc_state_name(c->core.state), c->core.target, c->core.pd.mv,
 			 ret, c->core.stop_error);
+	typec_snapshot_locked(c, attached, pd);
+	sync = true;
 	power_supply_changed(c->supply);
 	queue_delayed_work(system_freezable_wq, &c->work, HZ);
 out:
 	mutex_unlock(&c->lock);
+	if (sync)
+		typec_sync(c, attached, pd);
 }
 static irqreturn_t event_irq(int irq, void *data)
 {
 	struct np545_charger *c = data;
-	bool detached = false;
+	bool detached = false, attached[2], pd[2], sync = false;
 	u64 now = clock_ms(c);
 	enum pd_port port = irq == c->irq[IC19] ? IC19 : IC10;
 	int ret;
@@ -586,16 +777,21 @@ static irqreturn_t event_irq(int irq, void *data)
 	} else {
 		awake_step(c, detached);
 	}
+	typec_snapshot_locked(c, attached, pd);
+	sync = true;
 	mod_delayed_work(system_freezable_wq, &c->work, HZ);
 	power_supply_changed(c->supply);
 out:
 	mutex_unlock(&c->lock);
+	if (sync)
+		typec_sync(c, attached, pd);
 	return IRQ_HANDLED;
 }
 
 static enum power_supply_property props[] = {
 	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX, POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
@@ -636,6 +832,22 @@ static int get_prop(struct power_supply *psy, enum power_supply_property prop,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX: val->intval = core->adopted ? core->pd.mv * 1000 : 0; break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX: val->intval = core->adopted ? core->pd.ma * 1000 : 0; break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (!core->adopted)
+			val->intval = 0;
+		else if (c->adc_valid && clock_ms(c) - c->adc_stamp <= 6000)
+			val->intval = c->adc_vbus_mv * 1000;
+		else
+			ret = -ENODATA;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (!core->adopted)
+			val->intval = 0;
+		else if (c->adc_valid && clock_ms(c) - c->adc_stamp <= 6000)
+			val->intval = c->adc_iin_ma * 1000;
+		else
+			ret = -ENODATA;
+		break;
 	default: ret = -EINVAL;
 	}
 out:
@@ -647,7 +859,7 @@ static int set_prop(struct power_supply *psy, enum power_supply_property prop,
 {
 	struct np545_charger *c = power_supply_get_drvdata(psy);
 	if (prop != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
-	    (val->intval != 80 && val->intval != 100))
+	    val->intval < NC_MIN_LIMIT || val->intval > NC_MAX_LIMIT)
 		return -EINVAL;
 	mutex_lock(&c->lock);
 	c->core.limit = val->intval;
@@ -713,11 +925,29 @@ static ssize_t active_port_show(struct device *dev, struct device_attribute *att
 	mutex_unlock(&c->lock);
 	return sysfs_emit(buf, "%s\n", port);
 }
+static ssize_t battery_guard_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+	struct nc_guard g;
+
+	mutex_lock(&c->lock);
+	g = c->core.guard;
+	mutex_unlock(&c->lock);
+	return sysfs_emit(buf, "pf=%d imb=%d pf_bad=%u imb_bad=%u mfr=0x%04x aux=0x%04x\n",
+			  g.pf, g.imb, g.pf_bad, g.imb_bad,
+			  g.mfr >= 0 ? (unsigned int)g.mfr : 0xffffU,
+			  g.aux >= 0 ? (unsigned int)g.aux : 0xffffU);
+}
+static DEVICE_ATTR_RO(battery_guard);
 static DEVICE_ATTR_RO(active_port);
 static DEVICE_ATTR_RO(link_failure);
 static DEVICE_ATTR_RO(pd_observation);
 static DEVICE_ATTR_RO(control_state);
-static struct attribute *attributes_attrs[] = { &dev_attr_active_port.attr, &dev_attr_control_state.attr, &dev_attr_pd_observation.attr, &dev_attr_link_failure.attr, NULL };
+static struct attribute *attributes_attrs[] = {
+	&dev_attr_active_port.attr, &dev_attr_battery_guard.attr,
+	&dev_attr_control_state.attr, &dev_attr_pd_observation.attr,
+	&dev_attr_link_failure.attr, NULL,
+};
 ATTRIBUTE_GROUPS(attributes);
 
 static void release_client(void *client) { i2c_unregister_device(client); }
@@ -766,6 +996,7 @@ static void stop_action(void *data)
 	mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
 	mutex_lock(&c->lock);
+	adc_disable(c, true);
 	ret = nc_stop(&c->core);
 	mutex_unlock(&c->lock);
 	if (ret)
@@ -815,13 +1046,23 @@ static int watch_input(void *data)
 		return 0;
 	}
 	if (dual_port) {
-		/* Never enter offline watch while either controller reports a sink. */
-		if (port_role(c->pd[IC10]) != NO_INPUT || port_role(c->pd[IC19]) != NO_INPUT) {
-			mutex_unlock(&c->lock);
-			return 0;
+		int p;
+
+		/* Allow offline watch if each port is NO_INPUT or a refused
+		 * SINK_INPUT whose Consumer Switch is confirmed OFF.
+		 */
+		for (p = IC10; p <= IC19; p++) {
+			int role = port_role(c->pd[p]);
+
+			if (role == NO_INPUT)
+				continue;
+			if (role != SINK_INPUT || port_switches(c, p) != 0) {
+				mutex_unlock(&c->lock);
+				return 0;
+			}
 		}
 	}
-	ret = nc_sleep_input_idle(&c->core);
+	ret = nc_sleep_rearm_input(&c->core);
 	if (ret > 0)
 		c->port = IC10;
 	if (ret > 0) {
@@ -997,7 +1238,7 @@ static int probe(struct platform_device *pdev)
 	int ret;
 
 	if (!of_machine_is_compatible("samsung,np545xla") ||
-	    (charge_limit != 80 && charge_limit != 100))
+	    charge_limit < NC_MIN_LIMIT || charge_limit > NC_MAX_LIMIT)
 		return -ENODEV;
 	/* The old status bridge uses this name too; never publish two suppliers. */
 	cfg.drv_data = power_supply_get_by_name("np545-usb-c");
@@ -1036,6 +1277,8 @@ static int probe(struct platform_device *pdev)
 	cfg.drv_data = c;
 	c->supply = devm_power_supply_register(dev, &supply_desc, &cfg);
 	if (IS_ERR(c->supply)) return PTR_ERR(c->supply);
+	ret = typec_init(c);
+	if (ret) return ret;
 	c->irq[IC10] = gpiod_to_irq(c->gpio[IC10]);
 	if (c->irq[IC10] < 0) return c->irq[IC10];
 	ret = devm_request_threaded_irq(dev, c->irq[IC10], NULL, event_irq,
@@ -1107,6 +1350,7 @@ static void remove_driver(struct platform_device *pdev)
 #endif
 	disable_input_irqs(c);
 	stop_action(c);
+	typec_cleanup(c);
 }
 static void shutdown_driver(struct platform_device *pdev) { remove_driver(pdev); }
 static int suspend_driver(struct device *dev)
@@ -1118,6 +1362,7 @@ static int suspend_driver(struct device *dev)
 	c->suspended = true;
 	c->peer_errors = 0;
 	reset_peer_state(c);
+	adc_disable(c, true);
 	mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
 #ifdef NP545_S2IDLE_MAINTENANCE

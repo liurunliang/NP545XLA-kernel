@@ -8,6 +8,7 @@
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 
+#define SBS_MFR_STATUS       0x00
 #define SBS_MODE             0x03
 #define SBS_TEMPERATURE      0x08
 #define SBS_VOLTAGE          0x09
@@ -15,12 +16,16 @@
 #define SBS_SOC              0x0d
 #define SBS_REMAINING        0x0f
 #define SBS_FULL             0x10
+#define SBS_TIME_TO_EMPTY    0x12
+#define SBS_TIME_TO_FULL     0x13
 #define SBS_REQUEST_CURRENT  0x14
 #define SBS_REQUEST_VOLTAGE  0x15
 #define SBS_STATUS           0x16
+#define SBS_CYCLE_COUNT      0x17
 #define SBS_DESIGN_CAPACITY  0x18
 #define SBS_DESIGN_VOLTAGE   0x19
 #define SBS_SPEC_INFO        0x1a
+#define SBS_MFR_AUX          0x90
 #define SBS_ENERGY_MODE      BIT(15)
 #define SBS_FULL_FLAG        BIT(5)
 
@@ -76,14 +81,35 @@ static int capacity(struct np545_battery *bat, u8 reg, bool energy)
 	return raw * (energy ? 10000 : 1000);
 }
 
+static int health(struct np545_battery *bat)
+{
+	int flags = word(bat, SBS_STATUS);
+	int mfr, aux;
+
+	if (flags < 0)
+		return flags;
+	if (flags & 0x1000)
+		return POWER_SUPPLY_HEALTH_OVERHEAT;
+	mfr = word(bat, SBS_MFR_STATUS);
+	if (mfr >= 0 && mfr != 0xffff && (mfr & 0x0f00) == 0x0900)
+		return POWER_SUPPLY_HEALTH_DEAD;
+	aux = word(bat, SBS_MFR_AUX);
+	if ((aux >= 0 && aux != 0xffff && (aux & 0x0002)) || (flags & 0x980f))
+		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+	return POWER_SUPPLY_HEALTH_GOOD;
+}
+
 static enum power_supply_property properties[] = {
 	POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 	POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX, POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
-	POWER_SUPPLY_PROP_ENERGY_NOW, POWER_SUPPLY_PROP_ENERGY_FULL,
-	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN, POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_ENERGY_NOW,
+	POWER_SUPPLY_PROP_ENERGY_FULL, POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT, POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW, POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_PROP_PRESENT,
 };
 
 static int get_property(struct power_supply *psy, enum power_supply_property prop,
@@ -148,6 +174,29 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 		raw = capacity(bat, SBS_DESIGN_CAPACITY, prop == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		raw = capacity(bat, SBS_REMAINING, false);
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		raw = word(bat, SBS_CYCLE_COUNT);
+		if (raw == 0xffff)
+			return -ENODATA;
+		break;
+	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
+	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
+		raw = word(bat, prop == POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW ?
+				SBS_TIME_TO_EMPTY : SBS_TIME_TO_FULL);
+		if (raw == 0xffff)
+			return -ENODATA;
+		if (raw >= 0)
+			raw *= 60;
+		break;
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+		return 0;
+	case POWER_SUPPLY_PROP_HEALTH:
+		raw = health(bat);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -194,13 +243,12 @@ int np545_battery_charge_snapshot_v2(struct power_supply *psy, struct nc_sample 
 	value = word(bat, SBS_MODE);
 	if (value < 0 || (value & SBS_ENERGY_MODE))
 		return value < 0 ? value : -ENODATA;
-	/* EmuEC reads four SBS words. Never reuse an earlier cell reading. */
-	for (i = 0; i < ARRAY_SIZE(sample->cell_mv); i++) {
-		sample->cell_mv[i] = -ENODATA;
-		if ((sample->temp >= 50 && sample->temp < 120) ||
-		    (sample->temp > 330 && sample->temp <= 400))
-			sample->cell_mv[i] = word(bat, 0x3c + i);
-	}
+	/* EmuEC reads four SBS words. Always sample across all temperature bands. */
+	for (i = 0; i < ARRAY_SIZE(sample->cell_mv); i++)
+		sample->cell_mv[i] = word(bat, 0x3c + i);
+	/* Non-fatal read-only OEM battery error/imbalance telemetry (SBS 0x00 / 0x90). */
+	sample->mfr_status = word(bat, 0x00);
+	sample->mfr_aux = word(bat, 0x90);
 	READ_FIELD(request_ma, SBS_REQUEST_CURRENT);
 	READ_FIELD(request_mv, SBS_REQUEST_VOLTAGE);
 #undef READ_FIELD

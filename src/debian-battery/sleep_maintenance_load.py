@@ -23,7 +23,7 @@ def main():
         raise RuntimeError('sleep-maintenance kernel does not match this module set')
     limit_file = Path('/etc/np545-daily-power/charge-limit')
     limit = int(limit_file.read_text()) if limit_file.exists() else 100
-    if limit not in (80, 100):
+    if not 50 <= limit <= 100:
         raise ValueError('invalid persistent charge limit')
     for item in meta['modules']:
         module = bundle/item['file']

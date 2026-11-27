@@ -40,7 +40,8 @@ static unsigned int both_switches_on, iin_while_charging;
 static struct gpio_chip gpio;
 static int irq, soc = 90, temp = 290, volts = 8400, flags = 0x80;
 static bool fault_injected, fail_charge;
-static int full_mah = 5263;
+static int full_mah = 5263, cell_override[2];
+static u16 sim_mfr, sim_aux;
 static u16 regs[256];
 static unsigned int writes[256], selections;
 
@@ -64,6 +65,8 @@ static bool any_switch_on(void)
 {
 	return ports[0].sw || ports[1].sw;
 }
+
+static int active_port_idx(void);
 
 static void sync_vbus(void)
 {
@@ -97,6 +100,7 @@ static void detach_port(struct sim_port *p)
 static int sbs(u8 reg)
 {
 	switch (reg) {
+	case 0: return sim_mfr;
 	case 3: return 0;
 	case 8: return temp + 2731;
 	case 9: return volts;
@@ -104,14 +108,19 @@ static int sbs(u8 reg)
 	case 0xd: return soc;
 	case 0xf: return 4500;
 	case 0x10: return full_mah;
+	case 0x12: return 120;
+	case 0x13: return 45;
+	case 0x17: return 42;
 	case 0x18: return 5320;
-	case 0x3c: case 0x3d: return volts / 2;
+	case 0x3c: return cell_override[0] ? cell_override[0] : volts / 2;
+	case 0x3d: return cell_override[1] ? cell_override[1] : volts / 2;
 	case 0x3e: case 0x3f: return 0;
 	case 0x14: return 4256;
 	case 0x15: return 8860;
 	case 0x16: return flags;
 	case 0x19: return 7600;
 	case 0x1a: return 0x0031;
+	case 0x90: return sim_aux;
 	default: return 0;
 	}
 }
@@ -254,7 +263,16 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 			if (sleep_active && reg == 0x14 && !value)
 				sleep_zero_writes++;
 			if (reg == 0x14 && value && fail_charge) ret = -EIO;
-			else {
+			else if (reg == 0x35) {
+				if (value & 0x4000) {
+					int mv = port_mv(&ports[active_port_idx()]);
+					regs[0x23] = mv >= 3200 ? (u16)(((mv - 3200) / 64) << 8) : 0;
+					regs[0x25] = any_switch_on() ? (u16)(20 << 8) : 0;
+					regs[0x35] = value & ~0x4000;
+				} else {
+					regs[0x35] = value;
+				}
+			} else {
 				regs[reg] = value;
 				if (reg == 0x3f) regs[0x22] = value;
 			}
@@ -406,14 +424,23 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "fault")) { fault_injected = true; regs[0x20] = 0x8080; }
 	else if (sysfs_streq(buf, "write-fail")) { fail_charge = true; }
 	else if (sysfs_streq(buf, "write-ok")) { fail_charge = false; }
-	else if (sysfs_streq(buf, "hot")) { temp = 401; }
-	else if (sysfs_streq(buf, "precharge")) { volts = 6100; temp = 290; }
-	else if (sysfs_streq(buf, "cold")) { volts = 8000; temp = 80; }
-	else if (sysfs_streq(buf, "cool")) { volts = 8400; temp = 140; }
-	else if (sysfs_streq(buf, "warm")) { volts = 8000; temp = 360; }
-	else if (sysfs_streq(buf, "warm-high")) { volts = 8200; temp = 360; }
-	else if (sysfs_streq(buf, "aged")) { full_mah = 4028; temp = 290; }
-	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; }
+	else if (sysfs_streq(buf, "hot")) { temp = 451; }
+	else if (sysfs_streq(buf, "hot42")) { volts = 8000; temp = 420; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "hot46")) { volts = 8000; temp = 460; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "cool40")) { volts = 8000; temp = 400; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "deep")) { volts = 5500; temp = 250; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "cell-ov")) { volts = 8400; temp = 290; cell_override[0] = 4450; cell_override[1] = 3950; }
+	else if (sysfs_streq(buf, "pf")) { sim_mfr = 0x0900; notify = false; }
+	else if (sysfs_streq(buf, "pf-clear")) { sim_mfr = 0; notify = false; }
+	else if (sysfs_streq(buf, "imb")) { sim_aux = 0x0002; notify = false; }
+	else if (sysfs_streq(buf, "imb-clear")) { sim_aux = 0; notify = false; }
+	else if (sysfs_streq(buf, "precharge")) { volts = 6100; temp = 290; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "cold")) { volts = 8000; temp = 80; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "cool")) { volts = 8400; temp = 140; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "warm")) { volts = 8000; temp = 360; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "warm-high")) { volts = 8200; temp = 360; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "aged")) { full_mah = 4028; temp = 290; cell_override[0] = cell_override[1] = 0; }
+	else if (sysfs_streq(buf, "normal")) { full_mah = 5263; volts = 8400; temp = 290; cell_override[0] = cell_override[1] = 0; sim_mfr = sim_aux = 0; }
 	else if (sysfs_streq(buf, "v8696")) { regs[0x15] = 8696; notify = false; }
 	else ret = -EINVAL;
 
@@ -435,9 +462,9 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
 {
 	ssize_t len;
 	mutex_lock(&lock);
-	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d\n",
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u adc_opt=%u adc_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d\n",
 			 port_mv(&ports[active_port_idx()]), regs[0x14], regs[0x15], regs[0x3f],
-			 regs[0x12], writes[0x12], selections, wrong_port_writes,
+			 regs[0x12], writes[0x12], regs[0x35], writes[0x35], selections, wrong_port_writes,
 			 both_switches_on, iin_while_charging, ports[0].sw, ports[1].sw);
 	mutex_unlock(&lock);
 	return len;

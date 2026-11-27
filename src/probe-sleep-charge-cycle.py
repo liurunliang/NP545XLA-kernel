@@ -37,22 +37,22 @@ def capture():
 
 # Temperature bounds include the hysteresis range reachable from the preceding band.
 CHARGE_BANDS = {'charging-normal': (3776, 151, 349), 'charging-cool': (1216, 101, 199),
-                'charging-cold': (512, 50, 119), 'charging-warm': (1856, 331, 400),
-                'charging-precharge': (512, 50, 400)}
+                'charging-cold': (512, 50, 119), 'charging-warm': (1856, 331, 450),
+                'charging-precharge': (512, 50, 450)}
 
 
-ZERO_STATES = ('full-wait', 'cell-voltage-wait', 'charge-voltage-wait')
+ZERO_STATES = ('full-wait', 'cell-voltage-wait', 'charge-voltage-wait', 'timeout-wait', 'battery-fault-wait')
 
 
 def valid_target(state, target, voltage_uv, temp, *, legacy=False):
-    if state == 'full-wait':
+    if state in ('full-wait', 'timeout-wait', 'battery-fault-wait'):
         return target == 0
     if state == 'cell-voltage-wait':
         if legacy or target != 0 or not isinstance(temp, int):
             return False
-        return (50 <= temp < 120 or 330 < temp <= 400 and voltage_uv == 8304000)
+        return (50 <= temp <= 450 and (temp <= 330 or voltage_uv == 8304000))
     if state == 'charge-voltage-wait':
-        return (not legacy and target == 0 and isinstance(temp, int) and 50 <= temp <= 400
+        return (not legacy and target == 0 and isinstance(temp, int) and 50 <= temp <= 450
                 and (voltage_uv == 8304000 or isinstance(voltage_uv, int)
                      and 8496000 <= voltage_uv < 8760000 and voltage_uv % 8000 == 0))
     if state not in CHARGE_BANDS or not isinstance(temp, int):
@@ -111,7 +111,7 @@ def check_stage(stage, before, after, log):
         require(after['rtc_irq_count'] >= before['rtc_irq_count'] + cycles, 'RTC wake count too small')
         require('RTC wake accepted, sampling charger' in log, 'missing RTC wake attribution')
     for _, details in samples:
-        sample = re.fullmatch(r'(charging-(?:normal|cool|cold|warm|precharge)|full-wait|cell-voltage-wait|charge-voltage-wait) input=(\d+) mV '
+        sample = re.fullmatch(r'(charging-(?:normal|cool|cold|warm|precharge)|full-wait|cell-voltage-wait|charge-voltage-wait|timeout-wait|battery-fault-wait) input=(\d+) mV '
                               r'target=(\d+) mA actual=(-?\d+) mA temp=(-?\d+) error=0 stop=0(?: voltage=(\d+) mV)?', details)
         require(sample is not None and int(sample[2]) * 1000 == before['input']['voltage_max'],
                 'unexpected charger state or contract in maintenance sample')
@@ -150,8 +150,8 @@ def main():
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     flags = Path('/proc/cmdline').read_text().split()
-    require(set(flags) & {'np545.sleepcharge=1','np545.sleepusb=1','np545.sleepattach=1','np545.dualport=1','np545.dualwake=1'}, 'not a charging test entry')
-    check_usb = bool({'np545.sleepusb=1', 'np545.sleepattach=1','np545.dualport=1','np545.dualwake=1'}.intersection(flags)) and args.stage in ('rtc', 'platform')
+    require(set(flags) & {'np545.sleepcharge=1','np545.sleepusb=1','np545.sleepattach=1','np545.dualport=1','np545.dualwake=1','np545.latestcharge=1'}, 'not a charging test entry')
+    check_usb = bool({'np545.sleepusb=1', 'np545.sleepattach=1','np545.dualport=1','np545.dualwake=1','np545.latestcharge=1'}.intersection(flags)) and args.stage in ('rtc', 'platform')
     require('[s2idle]' in (PM/'mem_sleep').read_text() and '[none]' in (PM/'pm_test').read_text(),
             'unexpected PM settings')
     require((RTC/'name').read_text().startswith('rtc-pm8xxx ') and

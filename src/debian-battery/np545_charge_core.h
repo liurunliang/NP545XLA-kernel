@@ -17,29 +17,47 @@ typedef uint64_t u64;
 #define NC_WARM_MA 1856
 #define NC_COOL_MA 1216
 #define NC_LOW_MA 512
+#define NC_SWELL_MA 512
+#define NC_DEEP_MA 256
 #define NC_WARM_MV 8304
 #define NC_LOWER_PROFILE_MV 8696
 #define NC_PACK_MV 8760
 #define NC_MIN_MAIN_MV (NC_LOWER_PROFILE_MV - 200)
 #define NC_PRECHARGE_MV 6200
+#define NC_DEEP_MV 6000
+#define NC_MIN_PACK_MV 5000
+#define NC_CELL_SWELL_MV 4100
+#define NC_HOT_STOP_TEMP 450
+#define NC_HOT_RESUME_TEMP 400
+#define NC_PRECHARGE_TIMEOUT_MS (2ULL * 3600 * 1000)
+#define NC_MAIN_TIMEOUT_MS (18ULL * 3600 * 1000)
 #define NC_SLEEP_INTERVAL_MS 30000U
 #define NC_SLEEP_MAX_GAP_MS 60000U
+#define NC_MIN_LIMIT 50
+#define NC_MAX_LIMIT 100
 
 struct nc_sample {
 	int flags, capacity, temp, voltage_mv, current_ma, charge_mah;
 	int request_ma, request_mv;
 	u64 stamp_ms, duration_ms;
 	int design_mah, full_mah, cell_mv[4];
+	int mfr_status, mfr_aux; /* Read-only SBS 0x00 / 0x90 raw word or -errno. */
 };
 enum nc_state {
 	NC_WAIT_INPUT, NC_NEGOTIATING, NC_SETTLING, NC_CHARGING,
 	NC_COOL, NC_COLD, NC_WARM, NC_PRECHARGE, NC_FULL, NC_LIMIT,
-	NC_THERMAL, NC_REQUEST, NC_QUALIFY, NC_RECOVERY, NC_FAULT, NC_SUSPENDED, NC_CELL_WAIT, NC_VOLTAGE_WAIT,
+	NC_THERMAL, NC_REQUEST, NC_QUALIFY, NC_RECOVERY, NC_FAULT, NC_SUSPENDED,
+	NC_CELL_WAIT, NC_VOLTAGE_WAIT, NC_TIMEOUT, NC_BATTERY_WAIT,
 };
 struct nc_policy {
-	int limit, band, last_target, qualified;
-	bool hold, thermal_hold, request_hold, ticked;
-	u64 qualified_at, last_tick, active_ms;
+	int limit, band, last_target, qualified, timeout_soc;
+	bool hold, thermal_hold, request_hold, timeout_hold, last_precharge, ticked;
+	u64 qualified_at, last_tick, active_ms, precharge_ms;
+};
+struct nc_guard {
+	u8 pf_bad, pf_good, imb_bad, imb_good;
+	bool pf, imb;
+	int mfr, aux;
 };
 struct nc_pd {
 	u32 state, pdo;
@@ -70,13 +88,14 @@ struct nc_controller {
 	struct nc_policy policy;
 	struct nc_sample sample;
 	struct nc_pd pd;
+	struct nc_guard guard;
 	struct nc_link_failure link_failure;
 	enum nc_state state;
 	int limit, target, voltage, input_raw, input_dpm_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
 	bool verify_input_only; /* Bring-up: permit PD and path verification at zero pack current. */
-	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping;
+	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping, input_fault;
 	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
 };
 int nc_validate(const struct nc_sample *s, u64 now);
@@ -102,6 +121,7 @@ int nc_stop(struct nc_controller *c);
  * The PM coordinator must schedule a wake within NC_SLEEP_INTERVAL_MS.
  */
 int nc_sleep_input_idle(struct nc_controller *c);
+int nc_sleep_rearm_input(struct nc_controller *c);
 int nc_sleep_attach(struct nc_controller *c, bool rtc_armed, bool (*wake_pending)(void));
 int nc_sleep_prepare(struct nc_controller *c);
 int nc_sleep_poll(struct nc_controller *c);

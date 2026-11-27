@@ -136,9 +136,14 @@ class LoaderTests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_invalid_limit_precedes_module_writes(self):
-        self.put('/etc/np545-daily-power/charge-limit', b'90')
+        self.put('/etc/np545-daily-power/charge-limit', b'49')
         with self.assertRaises(ValueError): loader.main()
         self.assertFalse(self.calls)
+        self.put('/etc/np545-daily-power/charge-limit', b'101')
+        with self.assertRaises(ValueError): loader.main()
+        self.assertFalse(self.calls)
+        self.put('/etc/np545-daily-power/charge-limit', b'75')
+        loader.main(); self.assertEqual(self.calls[-1][-1], 'charge_limit=75')
 
     def test_modified_module_rejected(self):
         (self.bundle/'np545_battery.ko').write_bytes(b'changed')

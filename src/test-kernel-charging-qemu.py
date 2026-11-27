@@ -42,6 +42,15 @@ wait_value() {
 wait_value "$p/constant_charge_current" 3776000
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/input_current_limit" 2300000
+wait_value "$p/voltage_now" 14976000
+wait_value "$p/current_now" 1000000
+b=/sys/class/power_supply/np545-battery
+[ "$(cat "$b/cycle_count")" = 42 ] || fail bat_cycle_count
+[ "$(cat "$b/time_to_empty_now")" = 7200 ] || fail bat_tte
+[ "$(cat "$b/time_to_full_now")" = 2700 ] || fail bat_ttf
+[ "$(cat "$b/technology")" = "Li-ion" ] || fail bat_tech
+[ "$(cat "$b/health")" = "Good" ] || fail bat_health
+[ -d /sys/class/typec/port0/port0-partner ] || fail typec_port0_partner
 cat "$s/registers"
 echo precharge > "$s/scenario"
 wait_value "$p/constant_charge_current" 512000
@@ -57,8 +66,41 @@ wait_value "$p/constant_charge_current" 1856000
 grep -q '^charging-warm error=0 stop_error=0 target_mA=1856$' "$c/control_state" || fail warm_state
 wait_value "$p/constant_charge_voltage" 8304000
 echo warm-high > "$s/scenario"
+wait_value "$p/constant_charge_current" 512000
+grep -q '^charging-warm error=0 stop_error=0 target_mA=512$' "$c/control_state" || fail warm_swell_derate
+echo hot42 > "$s/scenario"
+wait_value "$p/constant_charge_current" 1856000
+wait_value "$p/constant_charge_voltage" 8304000
+echo hot46 > "$s/scenario"
+wait_value "$p/constant_charge_current" 0
+grep -q '^temperature-wait ' "$c/control_state" || fail hot46_stop
+echo cool40 > "$s/scenario"
+wait_value "$p/constant_charge_current" 1856000
+echo deep > "$s/scenario"
+wait_value "$p/constant_charge_current" 256000
+grep -q '^charging-precharge error=0 stop_error=0 target_mA=256$' "$c/control_state" || fail deep_precharge
+echo cell-ov > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 grep -q '^cell-voltage-wait ' "$c/control_state" || fail cell_guard
+echo normal > "$s/scenario"
+wait_value "$p/constant_charge_current" 3776000
+echo pf > "$s/scenario"
+wait_value "$p/constant_charge_current" 0
+grep -q '^battery-fault-wait ' "$c/control_state" || fail pf_guard_state
+grep -q 'pf=1 ' "$c/battery_guard" || fail pf_guard_sysfs
+[ "$(cat "$b/health")" = "Dead" ] || fail bat_health_pf
+echo pf-clear > "$s/scenario"
+wait_value "$p/constant_charge_current" 3776000
+grep -q 'pf=0 ' "$c/battery_guard" || fail pf_clear_sysfs
+echo imb > "$s/scenario"
+wait_value "$p/constant_charge_current" 0
+grep -q '^battery-fault-wait ' "$c/control_state" || fail imb_guard_state
+grep -q 'imb=1 ' "$c/battery_guard" || fail imb_guard_sysfs
+[ "$(cat "$b/health")" = "Unspecified failure" ] || fail bat_health_imb
+echo imb-clear > "$s/scenario"
+wait_value "$p/constant_charge_current" 3776000
+grep -q 'imb=0 ' "$c/battery_guard" || fail imb_clear_sysfs
+[ "$(cat "$b/health")" = "Good" ] || fail bat_health_clear
 echo aged > "$s/scenario"
 wait_value "$p/constant_charge_voltage" 8568000
 wait_value "$p/constant_charge_current" 2880000
@@ -74,14 +116,18 @@ grep -q 'target=0.*option_writes=0' "$s/registers" || fail full_hold
 # Actual timer/qualification path, not a mocked policy function.
 echo 95 > "$s/scenario"
 wait_value "$p/constant_charge_current" 3776000
-echo 80 > "$p/charge_control_end_threshold"
+echo 65 > "$p/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 0
-wait_value "$p/charge_control_start_threshold" 75
-if echo 90 > "$p/charge_control_end_threshold"; then fail invalid_limit; fi
+wait_value "$p/charge_control_start_threshold" 60
+if echo 49 > "$p/charge_control_end_threshold"; then fail invalid_limit_low; fi
+if echo 101 > "$p/charge_control_end_threshold"; then fail invalid_limit_high; fi
 echo 100 > "$p/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 3776000
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
+wait_value "$p/voltage_now" 0
+wait_value "$p/current_now" 0
+[ ! -e /sys/class/typec/port0/port0-partner ] || fail typec_port0_detached
 # The real disconnected PD chip can stop ACKing I2C; sysfs must remain fresh.
 echo quiet > "$s/scenario"
 sleep 5
@@ -162,7 +208,7 @@ wait_value "$p/constant_charge_voltage" 8696000
 # Real remove/reprobe must release GPIO, bus addresses, work and standard device.
 rmmod np545_charger
 [ ! -e "$p" ] || fail stale_supply
-grep -q 'target=0.*option_writes=0' "$s/registers" || fail unload_zero
+grep -q 'target=0.*option_writes=0 adc_opt=8192 ' "$s/registers" || fail unload_zero
 insmod /np545_charger.ko charge_limit=80
 wait_value "$p/constant_charge_current" 0
 wait_value "$p/charge_control_end_threshold" 80
@@ -194,6 +240,7 @@ wait_value "$c/active_port" ic19
 wait_value "$p/voltage_max" 12000000
 wait_value "$p/input_current_limit" 3000000
 wait_value "$p/constant_charge_current" 3776000
+[ -d /sys/class/typec/port1/port1-partner ] || fail typec_port1_partner
 grep -q 'both_switches_on=0 iin_while_charging=0' "$s/registers" || fail dual_bbm_invariants
 # M3: Unplugging active ic19 fails over seamlessly to standby ic10 (already 15V/3A).
 echo unplug-active > "$s/scenario"
@@ -308,7 +355,7 @@ else
     [ "$(cat "$m/sleep_zero_writes")" = 0 ] || fail intermediate_stop
     [ "$(cat "$p/constant_charge_current")" = 3776000 ] || fail final_current
 fi
-grep -q 'option_writes=0 selections=0' "$s/registers" || fail firmware_parameters_rewritten
+grep -q 'option_writes=0 .*selections=0' "$s/registers" || fail firmware_parameters_rewritten
 [ -z "$(cat "$r/wakealarm")" ] || fail leftover_alarm
 if [ "$case_id" = 5 ]; then
     # Let the preceding wake finish before testing the independent alarm refusal.
@@ -380,7 +427,7 @@ def main():
                 sha256={n:hashlib.sha256(f.read_bytes()).hexdigest() for n,f in files.items()})
     try:
         with (a.output/'qemu.log').open('w') as log:
-            code = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=220).returncode
+            code = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=320).returncode
         result['exit']=code
         trace=serial.read_text(errors='replace')
         assert code==0 and 'NC_QEMU_PASS' in trace,trace[-6000:]

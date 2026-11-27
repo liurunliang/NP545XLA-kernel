@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* NP545XLA OEM JEITA fast-charge policy with conservative 5..40 C Linux bounds.
+/* NP545XLA OEM JEITA fast-charge policy with 5..45 C Linux bounds.
  * Units: mA, mV, mAh, 0.1 C, boot milliseconds.
  */
 #ifdef __KERNEL__
@@ -18,7 +18,7 @@ int nc_validate(const struct nc_sample *s, u64 now)
 {
 	if (s->stamp_ms > now || now - s->stamp_ms > 3000 || s->duration_ms > 3000 ||
 	    s->flags < 0 || s->flags > 65535 || s->capacity < 0 || s->capacity > 100 ||
-	    s->temp < -200 || s->temp > 800 || s->voltage_mv < 6000 || s->voltage_mv > 8760 ||
+	    s->temp < -200 || s->temp > 800 || s->voltage_mv < NC_MIN_PACK_MV || s->voltage_mv > 8760 ||
 	    s->current_ma < -65534 || s->current_ma > 65534 ||
 	    s->charge_mah < 0 || s->charge_mah > 65534 ||
 	    s->request_ma < 0 || s->request_ma > 65534 ||
@@ -37,11 +37,15 @@ int nc_validate(const struct nc_sample *s, u64 now)
 
 void nc_policy_pause(struct nc_policy *p, u64 now)
 {
-	if (p->ticked && p->last_target && now >= p->last_tick)
+	if (p->ticked && p->last_target && now >= p->last_tick) {
 		p->active_ms += now - p->last_tick;
+		if (p->last_precharge)
+			p->precharge_ms += now - p->last_tick;
+	}
 	p->last_tick = now;
 	p->ticked = true;
 	p->last_target = 0;
+	p->last_precharge = false;
 }
 
 /* EmuEC SetChargerMain uses FCC / floor(design capacity / 100). */
@@ -70,7 +74,7 @@ static int main_profile(const struct nc_sample *s, int ceiling, int *mv)
 	return ma < max_ma ? ma : max_ma;
 }
 
-static bool cells_allow_charge(const struct nc_sample *s)
+static bool cells_consistent(const struct nc_sample *s, int min_mv)
 {
 	int active = 0, total = 0, i;
 
@@ -79,7 +83,7 @@ static bool cells_allow_charge(const struct nc_sample *s)
 
 		if (!mv) /* Unpopulated series position. */
 			continue;
-		if (mv < 2000 || mv >= 4100)
+		if (mv < min_mv || mv >= 65535)
 			return false;
 		total += mv;
 		active++;
@@ -88,26 +92,66 @@ static bool cells_allow_charge(const struct nc_sample *s)
 	return active == 2 && total >= s->voltage_mv - 100 && total <= s->voltage_mv + 100;
 }
 
+static int cells_max(const struct nc_sample *s)
+{
+	int max_mv = 0, i;
+
+	for (i = 0; i < 4; i++) {
+		int mv = s->cell_mv[i];
+
+		if (mv > max_mv && mv < 65535)
+			max_mv = mv;
+	}
+	return max_mv;
+}
+
+static bool cell_over(const struct nc_sample *s, int limit_mv)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		int mv = s->cell_mv[i];
+
+		if (mv > 0 && mv < 65535 && mv > limit_mv)
+			return true;
+	}
+	return false;
+}
+
+static bool cells_allow_charge(const struct nc_sample *s)
+{
+	return cells_consistent(s, 2000) && cells_max(s) < NC_CELL_SWELL_MV;
+}
+
 int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	      int limit, int ceiling_mv, int *voltage_mv, enum nc_state *state)
 {
 	int profile_ma, requested, target = 0, ret = nc_validate(s, now);
-	bool is_full = full(s);
+	bool is_full = full(s), swell = false, precharge = false, timeout_blocked;
 
 	if (ret)
 		return ret;
 	*voltage_mv = 0; /* Holds leave the verified voltage unchanged. */
-	if ((limit != 80 && limit != 100) ||
+	if (limit < NC_MIN_LIMIT || limit > NC_MAX_LIMIT ||
 	    (ceiling_mv != NC_PACK_MV && ceiling_mv != NC_LOWER_PROFILE_MV))
 		return -EINVAL;
 	if (p->ticked && now < p->last_tick)
 		return -EBADMSG;
-	if (p->ticked && p->last_target)
+	if (p->ticked && p->last_target) {
 		p->active_ms += now - p->last_tick;
+		if (p->last_precharge)
+			p->precharge_ms += now - p->last_tick;
+	}
 	p->last_tick = now;
 	p->ticked = true;
-	if (p->active_ms >= 8ULL * 3600 * 1000)
-		return -ETIMEDOUT;
+	if (s->voltage_mv >= NC_PRECHARGE_MV)
+		p->precharge_ms = 0;
+	if (!p->timeout_hold && (p->active_ms >= NC_MAIN_TIMEOUT_MS ||
+				 p->precharge_ms >= NC_PRECHARGE_TIMEOUT_MS)) {
+		p->timeout_hold = true;
+		p->timeout_soc = s->capacity;
+		p->qualified = 0;
+	}
 	if (p->limit && p->limit != limit) {
 		p->hold = true;
 		p->qualified = 0;
@@ -116,8 +160,9 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	if (is_full || s->capacity >= limit) {
 		p->hold = true;
 		p->active_ms = 0;
+		p->precharge_ms = 0;
 	}
-	if (s->temp < 50 || s->temp > 400) {
+	if (s->temp < 50 || s->temp > NC_HOT_STOP_TEMP) {
 		p->thermal_hold = true;
 		p->band = s->temp < 50 ? 1 : 2;
 		p->qualified = 0;
@@ -127,15 +172,18 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	requested = s->request_ma / 64 * 64;
 	if (requested < 64 || !s->request_mv)
 		p->request_hold = true;
+	timeout_blocked = p->timeout_hold && s->capacity > p->timeout_soc - 5;
 	if ((p->hold && (is_full || s->capacity > limit - 5)) ||
-	    (p->thermal_hold && (s->temp < 100 || s->temp > 350)) ||
-	    requested < 64 || !s->request_mv) {
+	    (p->thermal_hold && (s->temp < 100 || s->temp > NC_HOT_RESUME_TEMP)) ||
+	    timeout_blocked || requested < 64 || !s->request_mv) {
 		p->qualified = 0;
-		*state = p->thermal_hold ? NC_THERMAL : is_full ? NC_FULL :
+		*state = p->thermal_hold ? NC_THERMAL :
+			 timeout_blocked ? NC_TIMEOUT :
+			 is_full ? NC_FULL :
 			 p->hold ? NC_LIMIT : NC_REQUEST;
 		goto out;
 	}
-	if (p->hold || p->thermal_hold || p->request_hold) {
+	if (p->hold || p->thermal_hold || p->request_hold || p->timeout_hold) {
 		if (!p->qualified || now - p->qualified_at > 90000) {
 			p->qualified = 1;
 			p->qualified_at = now;
@@ -147,7 +195,11 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 			*state = NC_QUALIFY;
 			goto out;
 		}
-		p->hold = p->thermal_hold = p->request_hold = false;
+		if (p->timeout_hold) {
+			p->active_ms = 0;
+			p->precharge_ms = 0;
+		}
+		p->hold = p->thermal_hold = p->request_hold = p->timeout_hold = false;
 		p->qualified = 0;
 	}
 	if (p->band == 1 && s->temp >= 120)
@@ -165,8 +217,19 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	profile_ma = main_profile(s, ceiling_mv, voltage_mv);
 	if (p->band == 2)
 		*voltage_mv = NC_WARM_MV;
-	if ((p->band == 1 || p->band == 2) && !cells_allow_charge(s)) {
-		/* Only lower voltage while stopped. Recovery uses a fresh cell snapshot. */
+	if (p->band == 1 && !cells_allow_charge(s)) {
+		*voltage_mv = 0;
+		*state = NC_CELL_WAIT;
+		goto out;
+	}
+	if (p->band == 2) {
+		if (!cells_consistent(s, 2000)) {
+			*state = NC_CELL_WAIT;
+			goto out;
+		}
+		swell = cells_max(s) >= NC_CELL_SWELL_MV;
+	}
+	if (cell_over(s, *voltage_mv / 2 + 50)) {
 		if (p->band != 2)
 			*voltage_mv = 0;
 		*state = NC_CELL_WAIT;
@@ -180,13 +243,31 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 		goto out;
 	}
 	target = p->band == 1 ? NC_LOW_MA : p->band == 3 ? NC_COOL_MA :
-		 p->band == 2 ? NC_WARM_MA : NC_MAX_MA;
-	if (s->voltage_mv < NC_PRECHARGE_MV) {
+		 p->band == 2 ? (swell ? NC_SWELL_MA : NC_WARM_MA) : NC_MAX_MA;
+	if (s->voltage_mv < NC_DEEP_MV) {
+		if (s->temp < 100 || s->temp > 350) {
+			*voltage_mv = 0;
+			*state = NC_THERMAL;
+			target = 0;
+			goto out;
+		}
+		if (!cells_consistent(s, 2500) || cells_max(s) >= NC_CELL_SWELL_MV) {
+			*voltage_mv = 0;
+			*state = NC_CELL_WAIT;
+			target = 0;
+			goto out;
+		}
+		if (target > NC_DEEP_MA)
+			target = NC_DEEP_MA;
+		*state = NC_PRECHARGE;
+		precharge = true;
+	} else if (s->voltage_mv < NC_PRECHARGE_MV) {
 		int precharge_ma = ceiling_mv == NC_LOWER_PROFILE_MV ? 256 : NC_LOW_MA;
 
 		if (target > precharge_ma)
 			target = precharge_ma;
 		*state = NC_PRECHARGE;
+		precharge = true;
 	} else {
 		*state = p->band == 1 ? NC_COLD : p->band == 3 ? NC_COOL :
 			 p->band == 2 ? NC_WARM : NC_CHARGING;
@@ -201,6 +282,7 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	}
 out:
 	p->last_target = target;
+	p->last_precharge = precharge && target > 0;
 	return target;
 }
 
@@ -210,8 +292,8 @@ const char *nc_state_name(enum nc_state state)
 		"waiting-input", "negotiating", "input-settling", "charging-normal",
 		"charging-cool", "charging-cold", "charging-warm", "charging-precharge",
 		"full-wait", "limit-wait", "temperature-wait", "request-wait",
-		"recharge-confirm", "sample-recovery", "fault-latched", "suspended", "cell-voltage-wait",
-		"charge-voltage-wait",
+		"recharge-confirm", "sample-recovery", "fault-latched", "suspended",
+		"cell-voltage-wait", "charge-voltage-wait", "timeout-wait", "battery-fault-wait",
 	};
-	return state >= NC_WAIT_INPUT && state <= NC_VOLTAGE_WAIT ? names[state] : "unknown";
+	return state >= NC_WAIT_INPUT && state <= NC_BATTERY_WAIT ? names[state] : "unknown";
 }

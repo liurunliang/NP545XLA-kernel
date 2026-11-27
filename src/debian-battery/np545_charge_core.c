@@ -343,7 +343,7 @@ int nc_handoff_port(struct nc_controller *c)
 {
 	TRY(nc_stop(c));
 	memset(&c->pd, 0, sizeof(c->pd));
-	c->adopted = c->requested = c->recovering = c->valid = false;
+	c->adopted = c->requested = c->recovering = c->valid = c->input_fault = false;
 	c->fault = c->failures = c->good = 0;
 	c->deadline = c->last_write = c->settle_until = 0;
 	c->state = NC_WAIT_INPUT;
@@ -451,7 +451,7 @@ static int detached(struct nc_controller *c)
 		return link_failure(c, "detach-current", NULL, -1, -1);
 	memset(&c->policy, 0, sizeof(c->policy));
 	memset(&c->pd, 0, sizeof(c->pd));
-	c->adopted = c->requested = c->recovering = false;
+	c->adopted = c->requested = c->recovering = c->input_fault = false;
 	c->fault = c->failures = c->good = 0;
 	c->deadline = c->last_write = 0;
 	c->state = NC_WAIT_INPUT;
@@ -521,6 +521,47 @@ static int sleep_offline(struct nc_controller *c, int pd_error)
 	if (!c->valid || c->sample.current_ma >= 0)
 		return pd_error;
 	return detached(c);
+}
+
+static bool is_input_fault(int ret)
+{
+	return ret == -ETIMEDOUT || ret == -ERANGE || ret == -EPROTO ||
+	       ret == -ENOLINK || ret == -EAGAIN;
+}
+
+static void guard_word(int v, bool bad_sample, u8 *bad, u8 *good, bool *active)
+{
+	if (v < 0 || v == 0xffff) {
+		*bad = 0;
+		return;
+	}
+	if (bad_sample) {
+		*good = 0;
+		if (*bad < 4)
+			(*bad)++;
+		if (*bad >= 4)
+			*active = true;
+	} else {
+		*bad = 0;
+		if (*active) {
+			if (*good < 4)
+				(*good)++;
+			if (*good >= 4) {
+				*active = false;
+				*good = 0;
+			}
+		}
+	}
+}
+
+static void guard_update(struct nc_guard *g, const struct nc_sample *s)
+{
+	g->mfr = s->mfr_status;
+	g->aux = s->mfr_aux;
+	guard_word(s->mfr_status, (s->mfr_status & 0x0f00) == 0x0900,
+		   &g->pf_bad, &g->pf_good, &g->pf);
+	guard_word(s->mfr_aux, (s->mfr_aux & 0x0002) != 0,
+		   &g->imb_bad, &g->imb_good, &g->imb);
 }
 
 static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refresh)
@@ -619,6 +660,18 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		c->stamp = now;
 		return 0;
 	}
+	guard_update(&c->guard, &c->sample);
+	if (c->guard.pf || c->guard.imb) {
+		if (c->target)
+			TRY(set_current(c, 0));
+		nc_policy_pause(&c->policy, now);
+		c->began = 0;
+		c->positive = false;
+		c->state = NC_BATTERY_WAIT;
+		c->stamp = c->ops->now(c->ctx);
+		c->valid = true;
+		return 0;
+	}
 	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
 			   c->voltage_ceiling, &voltage, &state);
 	TRY(target);
@@ -662,7 +715,9 @@ static int run_step(struct nc_controller *c, bool irq_detach, u64 max_gap, bool 
 		c->recovering = true; c->good = 0; c->state = NC_RECOVERY;
 		return ret;
 	}
-	c->fault = ret; c->state = NC_FAULT;
+	c->fault = ret;
+	c->input_fault = !c->adopted && !stopped && is_input_fault(ret);
+	c->state = NC_FAULT;
 	return stopped ? stopped : ret;
 }
 int nc_step(struct nc_controller *c, bool irq_detach)
@@ -679,6 +734,7 @@ static bool sleep_ready(struct nc_controller *c)
 	case NC_CHARGING: case NC_COOL: case NC_COLD: case NC_WARM:
 	case NC_PRECHARGE: case NC_FULL: case NC_LIMIT: case NC_THERMAL:
 	case NC_REQUEST: case NC_QUALIFY: case NC_CELL_WAIT: case NC_VOLTAGE_WAIT:
+	case NC_TIMEOUT: case NC_BATTERY_WAIT:
 		return true;
 	default:
 		return false;
@@ -699,6 +755,29 @@ int nc_sleep_input_idle(struct nc_controller *c)
 	 */
 	TRY(nc_idle_input(c));
 	return c->valid && !c->target && c->sample.current_ma < 0;
+}
+
+int nc_sleep_rearm_input(struct nc_controller *c)
+{
+	int ret;
+
+	if (!c->fault)
+		return nc_sleep_input_idle(c);
+	if (!c->input_fault || c->sleeping || c->target)
+		return 0;
+	ret = nc_idle_input(c);
+	if (ret || !c->valid || c->target || c->sample.current_ma >= 0) {
+		c->valid = false;
+		c->state = NC_FAULT;
+		return ret;
+	}
+	c->fault = 0;
+	c->input_fault = false;
+	c->adopted = c->requested = c->recovering = false;
+	c->deadline = c->last_write = c->settle_until = 0;
+	memset(&c->pd, 0, sizeof(c->pd));
+	c->state = NC_WAIT_INPUT;
+	return nc_sleep_input_idle(c);
 }
 
 int nc_sleep_prepare(struct nc_controller *c)
@@ -778,12 +857,17 @@ int nc_sleep_attach(struct nc_controller *c, bool rtc_armed, bool (*wake_pending
 wait:
 		c->ops->delay(c->ctx, 100);
 	}
-	if (!c->fault)
+	if (!c->fault) {
 		c->fault = ret;
+		c->input_fault = !c->adopted && is_input_fault(ret);
+	}
 stop:
 	stopped = nc_stop(c);
-	if (stopped && !c->fault)
-		c->fault = stopped;
+	if (stopped) {
+		c->input_fault = false;
+		if (!c->fault)
+			c->fault = stopped;
+	}
 	if (c->fault) {
 		c->valid = false;
 		c->state = NC_FAULT;

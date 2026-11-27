@@ -356,6 +356,11 @@ class Tests(unittest.TestCase):
         self.assertFalse(valid('charging-normal',2944,8696000,275))
         self.assertTrue(valid('charging-normal',2880,8696000,275))
         self.assertFalse(valid('charging-normal',511,8760000,275))
+        self.assertTrue(valid('charging-warm',1856,8304000,450))
+        self.assertFalse(valid('charging-warm',1856,8304000,451))
+        self.assertTrue(valid('charging-warm',512,8304000,420))
+        self.assertTrue(valid('timeout-wait',0,8760000,275))
+        self.assertTrue(valid('battery-fault-wait',0,8760000,275))
         self.assertTrue(valid('full-wait',0,8760000,275))
 
     def test_probe_uses_voltage_logged_by_each_maintenance_round(self):
@@ -390,7 +395,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(cli.set_limit(80),dict(charge_limit=80,persistent=True))
         self.assertEqual(cli.configured_limit(),80)
         self.assertEqual((cli.SUPPLY/'charge_control_end_threshold').read_text(),'80\n')
-        with self.assertRaises(ValueError):cli.set_limit(90)
+        self.assertEqual(cli.set_limit(75),dict(charge_limit=75,persistent=True))
+        self.assertEqual(cli.configured_limit(),75)
+        with self.assertRaises(ValueError):cli.set_limit(49)
+        with self.assertRaises(ValueError):cli.set_limit(101)
         self.assertIsInstance(cli.read(self.root/'missing'),dict)
 
 
