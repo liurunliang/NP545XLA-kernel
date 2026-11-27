@@ -41,6 +41,50 @@ def verify_runtime(source, target, required):
         raise ValueError('boot bundle runtime mismatch: ' + str(target))
 
 
+def verify_sha256sums(bundle):
+    for line in (bundle / 'SHA256SUMS').read_text().splitlines():
+        sha, name = line.split('  ', 1)
+        assert re.fullmatch('[a-f0-9]{64}', sha)
+        path = Path(name)
+        assert not path.is_absolute() and '..' not in path.parts
+        assert digest(bundle / path) == sha, name
+
+
+def resolve_runtime_expectations(boot_bundle, meta, modules_bundle=None):
+    """Return list of (source_path, target_str) pairs for runtime verification."""
+    runtime_root = '/usr/lib/np545xla-sleep-maintenance/' + meta['image'] + '/latestcharge/'
+    dropin = '/etc/systemd/system/np545-kernel-charge.service.d/99-latest-charging.conf'
+    pairs = []
+    if modules_bundle is None:
+        for source, target in meta['runtime_files'].items():
+            assert target.startswith(runtime_root) or target == dropin
+            assert '..' not in Path(target).parts and '..' not in Path(source).parts
+            assert not Path(source).is_absolute()
+            pairs.append((boot_bundle / source, target))
+        return pairs
+
+    mb = modules_bundle.resolve()
+    verify_sha256sums(mb)
+    mod_meta = json.loads((mb / 'metadata.json').read_text())
+    if mod_meta.get('kind') != 'np545-latest-charging-modules-v1':
+        raise ValueError('unexpected modules bundle kind: ' + str(mod_meta.get('kind')))
+    if (mod_meta['image'] != meta['image'] or
+            mod_meta['kernel_notes_sha256'] != meta['kernel_notes_sha256'] or
+            mod_meta['boot_trial_efi'] != meta['trial_efi'] or
+            mod_meta['boot_latest_efi'] != meta['latest_efi'] or
+            mod_meta['marker'] != meta['marker'] or
+            mod_meta['dropin_path'] != dropin or
+            mod_meta['dropin_sha256'] != digest(boot_bundle / '99-latest-charging.conf')):
+        raise ValueError('modules bundle does not match boot bundle identity')
+    for source, target in mod_meta['runtime_files'].items():
+        assert target.startswith(runtime_root)
+        assert '..' not in Path(target).parts and '..' not in Path(source).parts
+        assert not Path(source).is_absolute()
+        pairs.append((mb / source, target))
+    pairs.append((boot_bundle / '99-latest-charging.conf', dropin))
+    return pairs
+
+
 def verify_live_trial(meta):
     cmdline = Path('/proc/cmdline').read_text().split()
     if meta['marker'] not in cmdline:
@@ -64,9 +108,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('check', 'install', 'arm', 'promote'))
     p.add_argument('--bundle', type=Path, required=True)
+    p.add_argument('--modules-bundle', type=Path,
+                   help='Optional np545-latest-charging-modules-v1 bundle for check/arm/promote')
     a = p.parse_args()
     b = a.bundle.resolve()
     assert os.geteuid() == 0
+    if a.modules_bundle and a.action == 'install':
+        raise ValueError('--modules-bundle is only allowed with check, arm, or promote')
 
     meta = json.loads((b / 'metadata.json').read_text())
     assert meta.get('kind') == 'np545-latest-charging-v1'
@@ -75,21 +123,12 @@ def main():
     assert env_name == 'np545-latestcharge.env' and env_key == 'np545_latestcharge_once'
     assert meta['marker'] == 'np545.latestcharge=1'
 
-    for line in (b / 'SHA256SUMS').read_text().splitlines():
-        sha, name = line.split('  ', 1)
-        assert re.fullmatch('[a-f0-9]{64}', sha)
-        path = Path(name)
-        assert not path.is_absolute() and '..' not in path.parts
-        assert digest(b / path) == sha, name
+    verify_sha256sums(b)
 
     runtime = meta['runtime_files']
-    runtime_root = '/usr/lib/np545xla-sleep-maintenance/' + meta['image'] + '/latestcharge/'
-    dropin = '/etc/systemd/system/np545-kernel-charge.service.d/99-latest-charging.conf'
-    for source, target in runtime.items():
-        assert target.startswith(runtime_root) or target == dropin
-        assert '..' not in Path(target).parts and '..' not in Path(source).parts
-        assert not Path(source).is_absolute()
-        verify_runtime(b / source, Path(target), required=a.action in ('arm', 'promote'))
+    expected_runtime = resolve_runtime_expectations(b, meta, a.modules_bundle)
+    for source_path, target in expected_runtime:
+        verify_runtime(source_path, Path(target), required=a.action in ('arm', 'promote'))
 
     wifi_package = meta['wifi_sleep_package']
     assert wifi_package == 'np545xla-usb-retention-wifi-sleep_1.0-5_all.deb'
@@ -100,7 +139,11 @@ def main():
     if a.action == 'promote':
         verify_live_trial(meta)
     else:
-        allowed_notes = {meta['before_kernel_notes_sha256'], meta['kernel_notes_sha256']}
+        allowed_notes = {
+            meta['before_kernel_notes_sha256'],
+            meta['kernel_notes_sha256'],
+            *meta.get('allowed_before_notes', []),
+        }
         assert digest(Path('/sys/kernel/notes')) in allowed_notes
 
     assert command('findmnt', '-no', 'UUID', '/') == 'aeb13805-ba45-4385-8a98-067b839ca579'
@@ -148,12 +191,16 @@ def main():
             assert digest(m / f"boot/daily-media-{meta['dt']}.dtb") == meta['dt']
             for source, rel in (('latestcharge.dtb', dt_rel), ('latestcharge-dt.sum', dt_sum)):
                 verify_runtime(b / source, m / rel, required=a.action in ('arm', 'promote'))
+            allowed_base_efis = set(meta.get('allowed_base_efis', [meta['base_efi']]))
+            current_efi = digest(loader)
+            upgrading = current_efi != meta['base_efi']
             if a.action in ('check', 'install'):
-                assert digest(loader) == meta['base_efi']
-                assert not flag.exists()
+                assert current_efi in allowed_base_efis, f'unexpected current EFI: {current_efi}'
+                if not upgrading:
+                    assert not flag.exists()
                 assert shutil.disk_usage(m).free > 2 * (b / 'trial.EFI').stat().st_size + 1048576
             else:
-                assert digest(loader) == meta['trial_efi']
+                assert current_efi == meta['trial_efi']
                 assert digest(Path(meta['image_path'])) == meta['image']
                 assert digest(m / meta['checksum_path'].lstrip('/')) == digest(b / 'Image.sum')
             for f in (m / 'boot').glob('np545-*.env'):
@@ -172,6 +219,10 @@ def main():
                     backup = m / f"EFI/BOOT/BOOTAA64.EFI.pre-latestcharge-{meta['base_efi'][:16]}"
                     if not backup.exists():
                         publish(b / 'original.EFI', backup)
+                    if upgrading:
+                        prev_backup = m / f"EFI/BOOT/BOOTAA64.EFI.pre-latestcharge-{current_efi[:16]}"
+                        if not prev_backup.exists():
+                            publish(loader, prev_backup)
                     image = Path(meta['image_path'])
                     assert not image.exists() or digest(image) == meta['image']
                     publish(b / 'Image', image)
@@ -205,8 +256,8 @@ def main():
                 assert digest(m / meta['checksum_path'].lstrip('/')) == digest(b / 'Image.sum')
                 assert digest(m / dt_rel) == trial_dt and digest(m / dt_sum) == digest(b / 'latestcharge-dt.sum')
                 assert grub(flag, 'list') == env_key + '=' + ('1' if a.action == 'arm' else '0')
-                for source, target in runtime.items():
-                    verify_runtime(b / source, Path(target), required=True)
+                for source_path, target in expected_runtime:
+                    verify_runtime(source_path, Path(target), required=True)
 
             assert sleep_before == {
                 n: os.readlink('/etc/systemd/system/' + n + '.target')

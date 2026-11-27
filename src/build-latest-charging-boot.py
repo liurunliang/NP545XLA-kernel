@@ -33,6 +33,8 @@ def main():
     for name in ('efi', 'kernel', 'maintenance-modules', 'validation', 'board-dtb', 'output'):
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument('--before-notes', help='Expected /sys/kernel/notes sha256 on live machine before install')
+    p.add_argument('--allow-upgrade-from', type=Path, action='append', default=[],
+                   help='Previous np545-latest-charging-v1 boot bundle(s) allowed as upgrade sources')
     a = p.parse_args()
     src = Path(__file__).resolve().parent
     out = a.output.resolve()
@@ -50,6 +52,8 @@ def main():
     assert cases.get(7) == 1 and cases.get(8) == 0
     assert cases.get(10) == 1 and cases.get(11) == 0
     assert cases.get(12) == 3 and cases.get(13) == 0
+    if 14 in cases:
+        assert cases[14] == 1
 
     image = digest(a.kernel / 'Image')
     assert tests['qa-coordinator']['image_sha256'] == image
@@ -211,16 +215,30 @@ fi
     subprocess.run(['bash', str(src / 'build-debian-wifi-sleep.sh'), str(out)], check=True)
     assert (out / WIFI_SLEEP_DEB).is_file()
 
+    before_notes = a.before_notes or '6169b5978e07a880b081e8ed0f24349e2ca24f83391aedbb62771ebc0fe6f2b4'
+    allowed_base_efis = [base_sha]
+    allowed_before_notes = [before_notes]
+    for prev_dir in a.allow_upgrade_from:
+        prev_meta = json.loads((prev_dir / 'metadata.json').read_text())
+        assert prev_meta.get('kind') == 'np545-latest-charging-v1', str(prev_dir)
+        for key in ('trial_efi', 'latest_efi'):
+            if prev_meta[key] not in allowed_base_efis:
+                allowed_base_efis.append(prev_meta[key])
+        if prev_meta['kernel_notes_sha256'] not in allowed_before_notes:
+            allowed_before_notes.append(prev_meta['kernel_notes_sha256'])
+
     meta = dict(
         kind='np545-latest-charging-v1',
         base_efi=base_sha,
+        allowed_base_efis=allowed_base_efis,
         trial_efi=digest(out / 'trial.EFI'),
         latest_efi=digest(out / 'latest.EFI'),
         image=image,
         image_path=image_path,
         checksum_path=checksum_path,
         kernel_notes_sha256=notes,
-        before_kernel_notes_sha256=a.before_notes or '6169b5978e07a880b081e8ed0f24349e2ca24f83391aedbb62771ebc0fe6f2b4',
+        before_kernel_notes_sha256=before_notes,
+        allowed_before_notes=allowed_before_notes,
         dt=BASE_DAILY_DT,
         trial_dt=dt_hash,
         rtc_module=digest(out / 'rtc-pm8xxx.ko'),
