@@ -188,6 +188,20 @@ class ModuleRefreshTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does not match boot bundle'):
             boot_inst.resolve_runtime_expectations(self.boot_bundle, boot_meta, self.mod_bundle)
 
+    def test_boot_verify_runtime_allowed_prev_on_same_image_upgrade(self):
+        src = self.boot_bundle / 'runtime/np545_charger.ko'
+        dst = self.root / self.dest_rel / 'np545_charger.ko'
+        prev_sha = digest(dst)
+        write(src, b'p26-charger')
+        with self.assertRaises(ValueError):
+            boot_inst.verify_runtime(src, dst, required=False)
+        boot_inst.verify_runtime(src, dst, required=False, allowed_prev=(prev_sha,))
+        with self.assertRaises(ValueError):
+            boot_inst.verify_runtime(src, dst, required=True, allowed_prev=(prev_sha,))
+        write(dst, b'tampered-charger')
+        with self.assertRaises(ValueError):
+            boot_inst.verify_runtime(src, dst, required=False, allowed_prev=(prev_sha,))
+
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()

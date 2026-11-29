@@ -44,6 +44,18 @@ def main():
             raise RuntimeError('IC19 support was not enabled at module load')
     if not Path('/sys/devices/platform/np545-charger/driver').exists():
         raise RuntimeError('sleep-maintenance charger did not bind')
+    for item in meta.get('optional_modules', ()):
+        dt_path = item.get('dt_path')
+        if dt_path and not Path(dt_path).exists():
+            continue
+        module = bundle / item['file']
+        if digest(module) != item['sha256']:
+            raise RuntimeError('module file changed: ' + item['file'])
+        sysmodule = Path('/sys/module') / item['name']
+        if not sysmodule.exists():
+            subprocess.run(['insmod', str(module)], check=True, timeout=20)
+        if digest(sysmodule / 'notes/.note.gnu.build-id') != item['note_sha256']:
+            raise RuntimeError('loaded module differs: ' + item['name'])
     print(json.dumps(dict(sleep_maintenance_modules=True, automatic_suspend=False,
                          kernel_notes_sha256=meta['kernel_notes_sha256'])))
 

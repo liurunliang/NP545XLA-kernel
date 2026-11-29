@@ -35,6 +35,8 @@ def main():
     p.add_argument('--before-notes', help='Expected /sys/kernel/notes sha256 on live machine before install')
     p.add_argument('--allow-upgrade-from', type=Path, action='append', default=[],
                    help='Previous np545-latest-charging-v1 boot bundle(s) allowed as upgrade sources')
+    p.add_argument('--led-modules', type=Path,
+                   help='Optional directory containing qcom-pbs.ko, led-class-multicolor.ko and leds-qcom-lpg.ko to enable pmc8180c_lpg charging LEDs in DTB')
     a = p.parse_args()
     src = Path(__file__).resolve().parent
     out = a.output.resolve()
@@ -69,6 +71,24 @@ def main():
     pin_state = '/soc@0/pinctrl@3100000/i2c5-active-state'
     assert subprocess.check_output(['fdtget', str(candidate_dt), pin_state, 'pins'], text=True).split() == ['gpio119', 'gpio120']
     subprocess.run(['fdtput', '-t', 's', str(candidate_dt), pin_state, 'pins', 'gpio121', 'gpio122'], check=True)
+    lpg_leds = False
+    if a.led_modules is not None:
+        lpg = '/soc@0/spmi@c440000/pmic@5/pwm'
+        assert subprocess.check_output(['fdtget', str(candidate_dt), lpg, 'compatible'], text=True).strip() == 'qcom,pmc8180c-lpg'
+        for reg, color, func, trig in (
+            (1, 1, 'charging', 'np545-charger-charging'),
+            (2, 2, 'charging', 'np545-charger-full'),
+            (3, 3, 'status', None),
+        ):
+            node = f'{lpg}/led@{reg}'
+            subprocess.run(['fdtput', '-c', str(candidate_dt), node], check=True)
+            subprocess.run(['fdtput', '-t', 'u', str(candidate_dt), node, 'reg', str(reg)], check=True)
+            subprocess.run(['fdtput', '-t', 'u', str(candidate_dt), node, 'color', str(color)], check=True)
+            subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'function', func], check=True)
+            if trig:
+                subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'linux,default-trigger', trig], check=True)
+            subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'default-state', 'off'], check=True)
+        lpg_leds = True
     dt_hash = digest(candidate_dt)
     dt_path = f'/boot/latestcharge-{dt_hash}.dtb'
     (out / 'latestcharge-dt.sum').write_text(f'{dt_hash}  {dt_path}\n')
@@ -199,16 +219,44 @@ fi
             modules.append(dict(
                 file=filename, name=name, sha256=digest(source), note_sha256=digest(note),
             ))
+    optional_modules = []
+    if lpg_leds:
+        led_dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/pwm/led@1'
+        for filename, name in (
+            ('qcom-pbs.ko', 'qcom_pbs'),
+            ('led-class-multicolor.ko', 'led_class_multicolor'),
+            ('leds-qcom-lpg.ko', 'leds_qcom_lpg'),
+        ):
+            source = a.led_modules / filename
+            shutil.copy2(source, runtime / filename)
+            with tempfile.TemporaryDirectory() as tmp:
+                note = Path(tmp) / 'note'
+                subprocess.run(
+                    ['objcopy', '--dump-section', '.note.gnu.build-id=' + str(note),
+                     str(source), str(Path(tmp) / 'module.ko')],
+                    check=True,
+                )
+                optional_modules.append(dict(
+                    file=filename, name=name, sha256=digest(source),
+                    note_sha256=digest(note), dt_path=led_dt,
+                ))
     shutil.copy2(src / 'debian-battery/sleep_maintenance_load.py', runtime / 'load.py')
     shutil.copy2(src / 'probe-sleep-charge-cycle.py', runtime / 'probe.py')
     shutil.copy2(src / 'debian-battery/kernel_charge.py', runtime / 'np545xla-kernel-charge')
-    (runtime / 'runtime.json').write_text(json.dumps(dict(
+    runtime_meta = dict(
         marker=marker, kernel_notes_sha256=notes, modules=modules,
-    ), indent=2) + '\n')
+    )
+    if optional_modules:
+        runtime_meta['optional_modules'] = optional_modules
+    (runtime / 'runtime.json').write_text(json.dumps(runtime_meta, indent=2) + '\n')
 
     destination = f'/usr/lib/np545xla-sleep-maintenance/{image}/{prefix}'
     dropin = '99-latest-charging.conf'
-    (out / dropin).write_text(f'[Service]\nExecStartPre=/usr/bin/python3 {destination}/load.py\n')
+    (out / dropin).write_text(
+        f'[Service]\n'
+        f'ExecStartPre=/usr/bin/python3 {destination}/load.py\n'
+        f'ExecStop=/usr/bin/python3 {destination}/np545xla-kernel-charge save-limit\n'
+    )
     runtime_files = {str(f.relative_to(out)): f'{destination}/{f.name}' for f in sorted(runtime.iterdir())}
     runtime_files[dropin] = f'/etc/systemd/system/np545-kernel-charge.service.d/{dropin}'
 
@@ -218,14 +266,24 @@ fi
     before_notes = a.before_notes or '6169b5978e07a880b081e8ed0f24349e2ca24f83391aedbb62771ebc0fe6f2b4'
     allowed_base_efis = [base_sha]
     allowed_before_notes = [before_notes]
+    allowed_prev_runtime = {}
     for prev_dir in a.allow_upgrade_from:
         prev_meta = json.loads((prev_dir / 'metadata.json').read_text())
-        assert prev_meta.get('kind') == 'np545-latest-charging-v1', str(prev_dir)
-        for key in ('trial_efi', 'latest_efi'):
-            if prev_meta[key] not in allowed_base_efis:
-                allowed_base_efis.append(prev_meta[key])
-        if prev_meta['kernel_notes_sha256'] not in allowed_before_notes:
-            allowed_before_notes.append(prev_meta['kernel_notes_sha256'])
+        prev_kind = prev_meta.get('kind')
+        assert prev_kind in ('np545-latest-charging-v1', 'np545-latest-charging-modules-v1'), str(prev_dir)
+        if prev_kind == 'np545-latest-charging-v1':
+            for key in ('trial_efi', 'latest_efi'):
+                if prev_meta[key] not in allowed_base_efis:
+                    allowed_base_efis.append(prev_meta[key])
+            if prev_meta['kernel_notes_sha256'] not in allowed_before_notes:
+                allowed_before_notes.append(prev_meta['kernel_notes_sha256'])
+        for prev_src, prev_dst in prev_meta.get('runtime_files', {}).items():
+            prev_file = prev_dir / prev_src
+            if prev_file.is_file():
+                allowed_prev_runtime.setdefault(prev_dst, [])
+                h = digest(prev_file)
+                if h not in allowed_prev_runtime[prev_dst]:
+                    allowed_prev_runtime[prev_dst].append(h)
 
     meta = dict(
         kind='np545-latest-charging-v1',
@@ -239,8 +297,10 @@ fi
         kernel_notes_sha256=notes,
         before_kernel_notes_sha256=before_notes,
         allowed_before_notes=allowed_before_notes,
+        allowed_prev_runtime=allowed_prev_runtime,
         dt=BASE_DAILY_DT,
         trial_dt=dt_hash,
+        lpg_leds=lpg_leds,
         rtc_module=digest(out / 'rtc-pm8xxx.ko'),
         default_preserved_in_trial=True,
         previous_latest_preserved_in_promotion=True,

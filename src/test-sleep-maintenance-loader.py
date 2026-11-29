@@ -47,7 +47,7 @@ class LoaderTests(unittest.TestCase):
 
     def run_command(self, args, **kwargs):
         self.assertEqual(args[0], 'insmod'); self.calls.append(args)
-        name = Path(args[1]).stem
+        name = Path(args[1]).stem.replace('-', '_')
         self.put('/sys/module/'+name+'/notes/.note.gnu.build-id', b'note-'+name.encode())
         if 'dual_port=1' in args:
             self.put('/sys/module/np545_charger/parameters/dual_port', b'Y')
@@ -163,6 +163,23 @@ class LoaderTests(unittest.TestCase):
     def test_default_limit(self):
         (self.root/'etc/np545-daily-power/charge-limit').unlink()
         loader.main(); self.assertEqual(self.calls[-1][-1], 'charge_limit=100')
+
+    def test_optional_led_modules_follow_dt_node(self):
+        dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/pwm/led@1'
+        opt = []
+        for fname, name in (('led-class-multicolor.ko', 'led_class_multicolor'),
+                            ('leds-qcom-lpg.ko', 'leds_qcom_lpg')):
+            contents = name.encode(); (self.bundle/fname).write_bytes(contents)
+            opt.append(dict(name=name, file=fname, sha256=self.sha(contents),
+                            note_sha256=self.sha(b'note-'+contents), dt_path=dt))
+        self.meta['optional_modules'] = opt
+        (self.bundle/'runtime.json').write_text(json.dumps(self.meta))
+        loader.main()
+        self.assertEqual(len(self.calls), 3)
+        self.put(dt + '/reg', b'\x00\x00\x00\x01')
+        loader.main()
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(Path(self.calls[-1][1]).name, 'leds-qcom-lpg.ko')
 
 
 if __name__ == '__main__':

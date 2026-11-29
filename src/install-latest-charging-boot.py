@@ -35,9 +35,17 @@ def publish(source, target):
     assert digest(target) == digest(source)
 
 
-def verify_runtime(source, target, required):
-    if target.is_symlink() or ((required or target.exists()) and
-            (not target.is_file() or digest(target) != digest(source))):
+def verify_runtime(source, target, required, allowed_prev=()):
+    if target.is_symlink():
+        raise ValueError('boot bundle runtime mismatch: ' + str(target))
+    if not target.exists():
+        if required:
+            raise ValueError('boot bundle runtime mismatch: ' + str(target))
+        return
+    if not target.is_file():
+        raise ValueError('boot bundle runtime mismatch: ' + str(target))
+    actual = digest(target)
+    if actual != digest(source) and (required or actual not in allowed_prev):
         raise ValueError('boot bundle runtime mismatch: ' + str(target))
 
 
@@ -102,6 +110,11 @@ def verify_live_trial(meta):
                    '/soc@0/pinctrl@3100000/i2c5-active-state', 'pins').split()
     if pins != ['gpio121', 'gpio122']:
         raise RuntimeError(f'unexpected i2c5-active-state pins in running DT: {pins}')
+    if meta.get('lpg_leds'):
+        led_reg = command('fdtget', '/sys/firmware/fdt',
+                          '/soc@0/spmi@c440000/pmic@5/pwm/led@1', 'reg').strip()
+        if led_reg != '1':
+            raise RuntimeError(f'unexpected pmc8180c_lpg led@1 reg in running DT: {led_reg}')
 
 
 def main():
@@ -127,8 +140,12 @@ def main():
 
     runtime = meta['runtime_files']
     expected_runtime = resolve_runtime_expectations(b, meta, a.modules_bundle)
+    allowed_prev_runtime = meta.get('allowed_prev_runtime', {})
     for source_path, target in expected_runtime:
-        verify_runtime(source_path, Path(target), required=a.action in ('arm', 'promote'))
+        verify_runtime(
+            source_path, Path(target), required=a.action in ('arm', 'promote'),
+            allowed_prev=allowed_prev_runtime.get(target, ()) if a.action in ('check', 'install') else (),
+        )
 
     wifi_package = meta['wifi_sleep_package']
     assert wifi_package == 'np545xla-usb-retention-wifi-sleep_1.0-5_all.deb'
