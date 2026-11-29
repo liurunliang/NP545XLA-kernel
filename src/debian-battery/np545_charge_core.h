@@ -47,7 +47,7 @@ enum nc_state {
 	NC_WAIT_INPUT, NC_NEGOTIATING, NC_SETTLING, NC_CHARGING,
 	NC_COOL, NC_COLD, NC_WARM, NC_PRECHARGE, NC_FULL, NC_LIMIT,
 	NC_THERMAL, NC_REQUEST, NC_QUALIFY, NC_RECOVERY, NC_FAULT, NC_SUSPENDED,
-	NC_CELL_WAIT, NC_VOLTAGE_WAIT, NC_TIMEOUT, NC_BATTERY_WAIT,
+	NC_CELL_WAIT, NC_VOLTAGE_WAIT, NC_TIMEOUT, NC_BATTERY_WAIT, NC_INHIBIT,
 };
 struct nc_policy {
 	int limit, band, last_target, qualified, timeout_soc;
@@ -91,11 +91,11 @@ struct nc_controller {
 	struct nc_guard guard;
 	struct nc_link_failure link_failure;
 	enum nc_state state;
-	int limit, target, voltage, input_raw, input_dpm_raw, fault, stop_error, failures, good;
+	int limit, target, voltage, option_raw, input_raw, input_dpm_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
 	bool verify_input_only; /* Bring-up: permit PD and path verification at zero pack current. */
-	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping, input_fault;
+	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping, input_fault, inhibit;
 	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
 };
 int nc_validate(const struct nc_sample *s, u64 now);

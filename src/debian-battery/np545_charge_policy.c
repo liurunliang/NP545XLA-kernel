@@ -294,6 +294,7 @@ const char *nc_state_name(enum nc_state state)
 		"full-wait", "limit-wait", "temperature-wait", "request-wait",
 		"recharge-confirm", "sample-recovery", "fault-latched", "suspended",
 		"cell-voltage-wait", "charge-voltage-wait", "timeout-wait", "battery-fault-wait",
+		"inhibit-wait",
 	};
-	return state >= NC_WAIT_INPUT && state <= NC_BATTERY_WAIT ? names[state] : "unknown";
+	return state >= NC_WAIT_INPUT && state <= NC_INHIBIT ? names[state] : "unknown";
 }

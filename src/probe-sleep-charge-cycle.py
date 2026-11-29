@@ -41,11 +41,12 @@ CHARGE_BANDS = {'charging-normal': (3776, 151, 349), 'charging-cool': (1216, 101
                 'charging-precharge': (512, 50, 450)}
 
 
-ZERO_STATES = ('full-wait', 'cell-voltage-wait', 'charge-voltage-wait', 'timeout-wait', 'battery-fault-wait')
+ZERO_STATES = ('full-wait', 'cell-voltage-wait', 'charge-voltage-wait',
+               'timeout-wait', 'battery-fault-wait', 'inhibit-wait')
 
 
 def valid_target(state, target, voltage_uv, temp, *, legacy=False):
-    if state in ('full-wait', 'timeout-wait', 'battery-fault-wait'):
+    if state in ('full-wait', 'timeout-wait', 'battery-fault-wait', 'inhibit-wait'):
         return target == 0
     if state == 'cell-voltage-wait':
         if legacy or target != 0 or not isinstance(temp, int):

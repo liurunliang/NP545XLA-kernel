@@ -43,8 +43,9 @@ def snapshot():
             'constant_charge_current', 'constant_charge_voltage',
             'charge_control_start_threshold', 'charge_control_end_threshold')},
         battery={p: read(BATTERY / p) for p in ('status', 'capacity', 'current_now', 'voltage_now',
-            'temp', 'charge_now', 'charge_full', 'cycle_count', 'time_to_empty_now',
-            'time_to_full_now', 'health')})
+            'voltage_max_design', 'power_now', 'temp', 'charge_now', 'charge_full', 'cycle_count',
+            'time_to_empty_now', 'time_to_full_now', 'health', 'serial_number',
+            'charge_control_start_threshold', 'charge_control_end_threshold', 'charge_behaviour')})
     guard = BOARD / 'battery_guard'
     if guard.exists():
         row['battery_guard'] = read(guard)
@@ -83,15 +84,7 @@ def start():
     raise RuntimeError('np545_charger did not bind; inspect the kernel journal')
 
 
-def stop():
-    if Path('/sys/module/np545_charger').exists():
-        command('modprobe', '-r', 'np545_charger')
-
-
-def set_limit(value):
-    if not 50 <= value <= 100:
-        raise ValueError('charge limit must be between 50 and 100')
-    (SUPPLY / 'charge_control_end_threshold').write_text(str(value) + '\n')
+def write_limit_file(value):
     LIMIT.parent.mkdir(parents=True, exist_ok=True)
     temporary = LIMIT.with_name('.charge-limit.' + str(os.getpid()))
     try:
@@ -100,7 +93,53 @@ def set_limit(value):
         temporary.replace(LIMIT)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def save_limit():
+    for target in (BATTERY / 'charge_control_end_threshold', SUPPLY / 'charge_control_end_threshold'):
+        if target.exists():
+            try:
+                value = int(target.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if not 50 <= value <= 100:
+                return dict(saved=False, reason='out-of-range', value=value)
+            try:
+                current = configured_limit() if LIMIT.exists() else 100
+            except (OSError, ValueError):
+                current = None
+            if current == value:
+                return dict(charge_limit=value, saved=False, changed=False)
+            write_limit_file(value)
+            return dict(charge_limit=value, saved=True, changed=True)
+    return dict(saved=False, reason='unavailable')
+
+
+def stop():
+    try:
+        save_limit()
+    except OSError:
+        pass
+    if Path('/sys/module/np545_charger').exists():
+        command('modprobe', '-r', 'np545_charger')
+
+
+def set_limit(value):
+    if not 50 <= value <= 100:
+        raise ValueError('charge limit must be between 50 and 100')
+    target = BATTERY / 'charge_control_end_threshold'
+    if not target.exists():
+        target = SUPPLY / 'charge_control_end_threshold'
+    target.write_text(str(value) + '\n')
+    write_limit_file(value)
     return dict(charge_limit=value, persistent=True)
+
+
+def set_behaviour(mode):
+    if mode not in ('auto', 'inhibit-charge'):
+        raise ValueError('charge behaviour must be auto or inhibit-charge')
+    (BATTERY / 'charge_behaviour').write_text(mode + '\n')
+    return dict(charge_behaviour=mode, persistent=False)
 
 
 def summarize(rows):
@@ -138,14 +177,17 @@ def record(output, seconds):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='action', required=True)
-    for action in ('start', 'stop', 'status'): sub.add_parser(action)
+    for action in ('start', 'stop', 'status', 'save-limit'): sub.add_parser(action)
     limit = sub.add_parser('limit'); limit.add_argument('value', type=int)
+    beh = sub.add_parser('behaviour'); beh.add_argument('mode', choices=('auto', 'inhibit-charge'))
     rec = sub.add_parser('record'); rec.add_argument('--seconds', type=int, default=600)
     rec.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     if a.action == 'start': result = start()
     elif a.action == 'stop': result = stop()
+    elif a.action == 'save-limit': result = save_limit()
     elif a.action == 'limit': result = set_limit(a.value)
+    elif a.action == 'behaviour': result = set_behaviour(a.mode)
     elif a.action == 'record': result = record(a.output, a.seconds)
     else: result = snapshot()
     print(json.dumps(result, indent=2))

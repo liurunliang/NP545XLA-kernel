@@ -780,6 +780,72 @@ static void p1_tests(void)
 	c.limit = 49; CHECK(step(&f, &c, 1000) == -EINVAL && !c.target);
 	setup(&f, &c, 12000); c.limit = 101;
 	CHECK(step(&f, &c, 0) == -EINVAL && !c.target);
+
+	/* P2.5: Volatile inhibit-charge (NC_INHIBIT) stops current at 0 mA, works in sleep,
+	 * preserves limit, persists across unplug, and yields precedence to battery guard.
+	 */
+	setup(&f, &c, 12000); c.limit = 80; f.sample.capacity = 60;
+	CHECK(!step(&f, &c, 0)); CHECK(c.target == NC_MAX_MA && c.state == NC_CHARGING);
+	c.inhibit = true;
+	CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_INHIBIT && !c.target && !c.fault && c.limit == 80 && c.adopted);
+	CHECK(!nc_sleep_prepare(&c));
+	f.now += NC_SLEEP_INTERVAL_MS; CHECK(!nc_sleep_service(&c, false));
+	CHECK(c.state == NC_INHIBIT && !c.target && !c.fault);
+	f.now += 2000; CHECK(!nc_sleep_finish(&c, false));
+	/* Battery guard takes precedence over inhibit. */
+	f.sample.mfr_status = 0x0900;
+	for (i = 0; i < 4; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_BATTERY_WAIT && c.guard.pf && c.inhibit);
+	f.sample.mfr_status = 0x0000;
+	for (i = 0; i < 4; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_INHIBIT && !c.guard.pf && !c.target);
+	/* Unplug/replug keeps user's inhibit intent; clearing resumes immediately. */
+	f.pd_mv = 0; f.regs[0x20] = 0; f.sample.current_ma = -800;
+	CHECK(!nc_step(&c, true)); CHECK(c.inhibit);
+	f.pd_mv = 12000; f.regs[0x20] = 0x8000; f.sample.current_ma = 800;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_INHIBIT && !c.target);
+	c.inhibit = false;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+
+	/* #2: Auto-upgrade sub-optimal non-5 V PDOs (>= 3 W gain) without churning 15V/3A <-> 12V/3A. */
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 3; f.accept_pdo = true;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(9000, 2000);  /* 18 W */
+	f.pdos[2] = pdo_ma(15000, 3000); /* 34.5 W (+16.5 W -> upgrade!) */
+	f.pd_index = 2; f.pd_rdo_ma = 2000;
+	CHECK(!step(&f, &c, 0)); CHECK(!c.adopted && c.state == NC_NEGOTIATING && c.pd.needs_select && c.pd.wanted_index == 3);
+	CHECK(!step(&f, &c, 2000)); CHECK(f.selects == 1 && f.enters == 1);
+	CHECK(!step(&f, &c, 1000)); CHECK(c.adopted && c.pd.mv == 15000 && c.input_raw == 0x2e00 && c.target == NC_MAX_MA);
+
+	setup(&f, &c, 15000);
+	f.custom_pd = true; f.pdo_count = 3; f.accept_pdo = true;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(12000, 2000); /* 24 W */
+	f.pdos[2] = pdo_ma(15000, 3000); /* 34.5 W (+10.5 W -> upgrade!) */
+	f.pd_index = 2; f.pd_rdo_ma = 2000;
+	CHECK(!step(&f, &c, 0)); CHECK(!c.adopted && c.pd.needs_select && c.pd.wanted_index == 3);
+	CHECK(!step(&f, &c, 2000)); CHECK(f.selects == 1);
+	CHECK(!step(&f, &c, 1000)); CHECK(c.adopted && c.pd.mv == 15000 && c.target == NC_MAX_MA);
+
+	/* 15V/3A (34.5 W) vs 12V/3A (36.0 W): +1.5 W < 3 W hysteresis -> stays put without churn. */
+	setup(&f, &c, 15000);
+	CHECK(!step(&f, &c, 0)); CHECK(c.adopted && !f.selects && c.pd.mv == 15000 && c.target == NC_MAX_MA);
+
+	/* #3b: BQ25710 ChargeOption0 == 0xe70c allowed on adopt; runtime drift still triggers -ESTALE. */
+	setup(&f, &c, 12000);
+	f.regs[0x12] = 0xe70c;
+	CHECK(!nc_init(&c, &ops, &f)); CHECK(c.option_raw == 0xe70c);
+	CHECK(!step(&f, &c, 0)); CHECK(c.target == NC_MAX_MA && c.option_raw == 0xe70c);
+	f.regs[0x12] = 0xe70e;
+	CHECK(step(&f, &c, 1000) == -ESTALE && !c.target && c.fault == -ESTALE);
+	setup(&f, &c, 12000);
+	f.regs[0x12] = 0xe70c;
+	CHECK(!nc_init(&c, &ops, &f));
+	CHECK(!step(&f, &c, 0));
+	f.regs[0x12] = 0xe70a;
+	CHECK(step(&f, &c, 1000) == -ESTALE && !c.target && c.fault == -ESTALE);
 }
 #ifndef NC_SHARED_TEST
 int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); p1_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }

@@ -361,6 +361,7 @@ class Tests(unittest.TestCase):
         self.assertTrue(valid('charging-warm',512,8304000,420))
         self.assertTrue(valid('timeout-wait',0,8760000,275))
         self.assertTrue(valid('battery-fault-wait',0,8760000,275))
+        self.assertTrue(valid('inhibit-wait',0,8760000,275))
         self.assertTrue(valid('full-wait',0,8760000,275))
 
     def test_probe_uses_voltage_logged_by_each_maintenance_round(self):
@@ -388,18 +389,33 @@ class Tests(unittest.TestCase):
         self.assertFalse(any(v[:2]==['systemctl','stop'] for v in self.tool.calls))
 
     def test_cli_limit_and_missing_measurements(self):
-        old=(cli.SUPPLY,cli.LIMIT)
-        self.addCleanup(lambda:setattr(cli,'SUPPLY',old[0]));self.addCleanup(lambda:setattr(cli,'LIMIT',old[1]))
-        cli.SUPPLY=self.root/'supply';cli.LIMIT=self.root/'charge-limit'
-        write(cli.SUPPLY/'charge_control_end_threshold','100\n')
+        old=(cli.SUPPLY,cli.BATTERY,cli.LIMIT)
+        self.addCleanup(lambda:setattr(cli,'SUPPLY',old[0]))
+        self.addCleanup(lambda:setattr(cli,'BATTERY',old[1]))
+        self.addCleanup(lambda:setattr(cli,'LIMIT',old[2]))
+        cli.SUPPLY=self.root/'supply';cli.BATTERY=self.root/'battery';cli.LIMIT=self.root/'charge-limit'
+        write(cli.BATTERY/'charge_control_end_threshold','100\n')
+        write(cli.BATTERY/'charge_behaviour','[auto] inhibit-charge\n')
         self.assertEqual(cli.set_limit(80),dict(charge_limit=80,persistent=True))
         self.assertEqual(cli.configured_limit(),80)
-        self.assertEqual((cli.SUPPLY/'charge_control_end_threshold').read_text(),'80\n')
+        self.assertEqual((cli.BATTERY/'charge_control_end_threshold').read_text(),'80\n')
         self.assertEqual(cli.set_limit(75),dict(charge_limit=75,persistent=True))
         self.assertEqual(cli.configured_limit(),75)
+        self.assertEqual(cli.set_behaviour('inhibit-charge'),dict(charge_behaviour='inhibit-charge',persistent=False))
+        self.assertEqual((cli.BATTERY/'charge_behaviour').read_text(),'inhibit-charge\n')
+        with self.assertRaises(ValueError):cli.set_behaviour('force-discharge')
         with self.assertRaises(ValueError):cli.set_limit(49)
         with self.assertRaises(ValueError):cli.set_limit(101)
         self.assertIsInstance(cli.read(self.root/'missing'),dict)
+        # GUI-modified sysfs limit persists via save_limit() and skips unchanged rewrites.
+        self.assertEqual(cli.save_limit(),dict(charge_limit=75,saved=False,changed=False))
+        write(cli.BATTERY/'charge_control_end_threshold','85\n')
+        self.assertEqual(cli.save_limit(),dict(charge_limit=85,saved=True,changed=True))
+        self.assertEqual(cli.configured_limit(),85)
+        self.assertEqual(cli.save_limit(),dict(charge_limit=85,saved=False,changed=False))
+        # Missing sysfs threshold returns unavailable cleanly (never raises on shutdown).
+        (cli.BATTERY/'charge_control_end_threshold').unlink()
+        self.assertEqual(cli.save_limit(),dict(saved=False,reason='unavailable'))
 
 
 if __name__=='__main__':

@@ -25,6 +25,7 @@
 #define SBS_DESIGN_CAPACITY  0x18
 #define SBS_DESIGN_VOLTAGE   0x19
 #define SBS_SPEC_INFO        0x1a
+#define SBS_SERIAL_NUMBER    0x1c
 #define SBS_MFR_AUX          0x90
 #define SBS_ENERGY_MODE      BIT(15)
 #define SBS_FULL_FLAG        BIT(5)
@@ -35,6 +36,8 @@ struct np545_battery {
 	struct delayed_work refresh;
 	int last_soc;
 	int last_status;
+	bool serial_valid;
+	char serial[8];
 };
 
 static int word(struct np545_battery *bat, u8 reg)
@@ -102,7 +105,8 @@ static int health(struct np545_battery *bat)
 static enum power_supply_property properties[] = {
 	POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
-	POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN, POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_POWER_NOW, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX, POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_ENERGY_NOW,
@@ -110,6 +114,7 @@ static enum power_supply_property properties[] = {
 	POWER_SUPPLY_PROP_CYCLE_COUNT, POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW, POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_SERIAL_NUMBER,
 };
 
 static int get_property(struct power_supply *psy, enum power_supply_property prop,
@@ -147,6 +152,26 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 		if (raw >= 0)
 			raw *= 1000;
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		val->intval = NC_PACK_MV * 1000;
+		return 0;
+	case POWER_SUPPLY_PROP_POWER_NOW: {
+		int mv = word(bat, SBS_VOLTAGE);
+		int ma = word(bat, SBS_CURRENT);
+		int ima;
+
+		if (mv < 0)
+			return mv;
+		if (ma < 0)
+			return ma;
+		if (!mv || mv == 0xffff)
+			return -ENODATA;
+		ima = (s16)ma;
+		if (ima < 0)
+			ima = -ima;
+		val->intval = mv * ima;
+		return 0;
+	}
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		raw = word(bat, prop == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX ?
@@ -197,6 +222,11 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 	case POWER_SUPPLY_PROP_HEALTH:
 		raw = health(bat);
 		break;
+	case POWER_SUPPLY_PROP_SERIAL_NUMBER:
+		if (!bat->serial_valid)
+			return -ENODATA;
+		val->strval = bat->serial;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -285,7 +315,7 @@ static int np545_probe(struct i2c_client *client)
 {
 	struct power_supply_config cfg = { .fwnode = dev_fwnode(&client->dev) };
 	struct np545_battery *bat;
-	int spec, volts, soc;
+	int spec, volts, soc, serial;
 
 	if (client->addr != 0x0b || !of_machine_is_compatible("samsung,np545xla") ||
 	    !i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_READ_WORD_DATA))
@@ -303,6 +333,11 @@ static int np545_probe(struct i2c_client *client)
 	// This board reports unscaled mV and mA. Reject an unfamiliar gauge.
 	if ((spec & 0xff00) || !volts || volts == 0xffff || soc > 100)
 		return dev_err_probe(&client->dev, -ENODEV, "unexpected SBS scale, voltage or SOC\n");
+	serial = word(bat, SBS_SERIAL_NUMBER);
+	if (serial >= 0 && serial != 0xffff) {
+		snprintf(bat->serial, sizeof(bat->serial), "%04x", (u16)serial);
+		bat->serial_valid = true;
+	}
 	cfg.drv_data = bat;
 	bat->supply = devm_power_supply_register(&client->dev, &supply_desc, &cfg);
 	if (IS_ERR(bat->supply))

@@ -5,6 +5,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
+#include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -44,6 +45,37 @@ static int full_mah = 5263, cell_override[2];
 static u16 sim_mfr, sim_aux;
 static u16 regs[256];
 static unsigned int writes[256], selections;
+
+struct sim_led {
+	struct led_classdev cdev;
+	unsigned int level;
+	unsigned long blink_on, blink_off;
+};
+static struct sim_led sim_leds[2];
+
+static void sim_led_set(struct led_classdev *cdev, enum led_brightness value)
+{
+	struct sim_led *l = container_of(cdev, struct sim_led, cdev);
+
+	WRITE_ONCE(l->level, value);
+	WRITE_ONCE(l->blink_on, 0);
+	WRITE_ONCE(l->blink_off, 0);
+}
+
+static int sim_led_blink(struct led_classdev *cdev, unsigned long *delay_on,
+			 unsigned long *delay_off)
+{
+	struct sim_led *l = container_of(cdev, struct sim_led, cdev);
+
+	if (!*delay_on && !*delay_off) {
+		*delay_on = 500;
+		*delay_off = 500;
+	}
+	WRITE_ONCE(l->level, cdev->max_brightness);
+	WRITE_ONCE(l->blink_on, *delay_on);
+	WRITE_ONCE(l->blink_off, *delay_off);
+	return 0;
+}
 
 static void put(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static u32 fixed_ma(int v_mv, int ma) { return (u32)((v_mv / 50) << 10 | (ma / 10)); }
@@ -120,6 +152,7 @@ static int sbs(u8 reg)
 	case 0x16: return flags;
 	case 0x19: return 7600;
 	case 0x1a: return 0x0031;
+	case 0x1c: return 0x1234;
 	case 0x90: return sim_aux;
 	default: return 0;
 	}
@@ -381,6 +414,19 @@ static ssize_t scenario_store(struct device *dev, struct device_attribute *attr,
 		p->pdos[1] = fixed_ma(12000, 2000);
 		p->attached = true; p->index = 1; p->rdo_ma = 3000; p->sw = 1;
 		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "9v2a-up")) {
+		detach_port(&ports[0]); detach_port(&ports[1]);
+		target_idx = 0; p = &ports[0];
+		p->pdo_count = 3;
+		p->pdos[0] = fixed_ma(5000, 3000);
+		p->pdos[1] = fixed_ma(9000, 2000);
+		p->pdos[2] = fixed_ma(15000, 3000);
+		p->attached = true; p->index = 2; p->rdo_ma = 2000; p->sw = 1;
+		fault_injected = false; sync_vbus();
+	} else if (sysfs_streq(buf, "opt-e70c")) {
+		regs[0x12] = 0xe70c; notify = false;
+	} else if (sysfs_streq(buf, "opt-e70e")) {
+		regs[0x12] = 0xe70e; notify = false;
 	} else if (sysfs_streq(buf, "20v-stepdown")) {
 		detach_port(&ports[0]); detach_port(&ports[1]);
 		target_idx = 0; p = &ports[0];
@@ -462,10 +508,12 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
 {
 	ssize_t len;
 	mutex_lock(&lock);
-	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u adc_opt=%u adc_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d\n",
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u adc_opt=%u adc_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d led_red=%u/%lu led_green=%u/%lu\n",
 			 port_mv(&ports[active_port_idx()]), regs[0x14], regs[0x15], regs[0x3f],
 			 regs[0x12], writes[0x12], regs[0x35], writes[0x35], selections, wrong_port_writes,
-			 both_switches_on, iin_while_charging, ports[0].sw, ports[1].sw);
+			 both_switches_on, iin_while_charging, ports[0].sw, ports[1].sw,
+			 READ_ONCE(sim_leds[0].level), READ_ONCE(sim_leds[0].blink_on),
+			 READ_ONCE(sim_leds[1].level), READ_ONCE(sim_leds[1].blink_on));
 	mutex_unlock(&lock);
 	return len;
 }
@@ -589,7 +637,33 @@ static int __init sim_init(void)
 			goto pd_out;
 		}
 	}
+	memset(sim_leds, 0, sizeof(sim_leds));
+	sim_leds[0].cdev.name = "sim-red:charging";
+	sim_leds[0].cdev.max_brightness = LED_FULL;
+	sim_leds[0].cdev.default_trigger = "np545-charger-charging";
+	sim_leds[0].cdev.brightness_set = sim_led_set;
+	sim_leds[0].cdev.blink_set = sim_led_blink;
+	sim_leds[1].cdev.name = "sim-green:charging";
+	sim_leds[1].cdev.max_brightness = LED_FULL;
+	sim_leds[1].cdev.default_trigger = "np545-charger-full";
+	sim_leds[1].cdev.brightness_set = sim_led_set;
+	sim_leds[1].cdev.blink_set = sim_led_blink;
+	ret = led_classdev_register(&pdev->dev, &sim_leds[0].cdev);
+	if (ret)
+		goto led0_err;
+	ret = led_classdev_register(&pdev->dev, &sim_leds[1].cdev);
+	if (ret) {
+		led_classdev_unregister(&sim_leds[0].cdev);
+		goto led0_err;
+	}
 	return 0;
+led0_err:
+	if (second_port) {
+		i2c_del_adapter(&second_bus);
+		of_node_put(second_bus.dev.of_node);
+	}
+	i2c_del_adapter(&bat_bus);
+	of_node_put(bat_bus.dev.of_node);
 pd_out:
 	i2c_del_adapter(&pd_bus);
 gpio_out:
@@ -606,6 +680,8 @@ driver:
 }
 static void __exit sim_exit(void)
 {
+	led_classdev_unregister(&sim_leds[1].cdev);
+	led_classdev_unregister(&sim_leds[0].cdev);
 	if (second_port) {
 		i2c_del_adapter(&second_bus);
 		of_node_put(second_bus.dev.of_node);

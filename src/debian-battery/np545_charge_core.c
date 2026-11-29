@@ -119,7 +119,7 @@ static int settings(struct nc_controller *c, bool adopt)
 	opt = bq(c, 0x12); voltage = bq(c, 0x15); target = bq(c, 0x14);
 	host = bq(c, 0x3f); dpm = bq(c, 0x22);
 	TRY(opt); TRY(voltage); TRY(target); TRY(host); TRY(dpm);
-	if (opt != 0xe70e || (voltage != 8400 && voltage != NC_WARM_MV &&
+	if ((opt != 0xe70e && opt != 0xe70c) || (voltage != 8400 && voltage != NC_WARM_MV &&
 	    (voltage < NC_MIN_MAIN_MV || voltage > NC_PACK_MV || voltage % 8)))
 		return -ESTALE;
 	if (!valid_input_raw(host) || !valid_input_raw(dpm) || dpm > host)
@@ -136,11 +136,13 @@ static int settings(struct nc_controller *c, bool adopt)
 			c->voltage_ceiling = NC_PACK_MV;
 		if (voltage != c->voltage && voltage != 8400 && voltage != NC_PACK_MV)
 			c->voltage_ceiling = NC_LOWER_PROFILE_MV;
+		c->option_raw = opt;
 		c->voltage = voltage;
 		c->input_raw = host;
 		c->input_dpm_raw = dpm;
 		c->target = target;
-	} else if (voltage != c->voltage || host != c->input_raw || target != c->target) {
+	} else if (opt != c->option_raw || voltage != c->voltage ||
+		   host != c->input_raw || target != c->target) {
 		return -ESTALE;
 	} else {
 		c->input_dpm_raw = dpm;
@@ -243,7 +245,13 @@ int nc_read_pd(struct nc_controller *c, struct nc_pd *pd)
 	cur_uw = (u64)pd->mv * (u64)cur_lim;
 	pd->limit_ma = cur_lim;
 	pd->effective_mw = (int)(cur_uw / 1000U);
-	if (pd->mv <= 5000 && best_index && best_index != index && best_uw > cur_uw) {
+	/* Upgrade any 5 V contract whenever a higher-wattage <= 15 V PDO exists,
+	 * and upgrade non-5 V sub-optimal contracts (e.g. 9 V/2 A or 12 V/2 A)
+	 * when a >= 3 W stronger <= 15 V PDO is advertised (hysteresis prevents
+	 * needless 15 V/3 A 34.5 W <-> 12 V/3 A 36.0 W churn on live adapters).
+	 */
+	if (best_index && best_index != index &&
+	    (pd->mv <= 5000 ? best_uw > cur_uw : best_uw >= cur_uw + 3000000ULL)) {
 		pd->pdo = best_pdo;
 		pd->wanted_index = best_index;
 		pd->wanted_mv = best_mv;
@@ -672,6 +680,17 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		c->valid = true;
 		return 0;
 	}
+	if (c->inhibit) {
+		if (c->target)
+			TRY(set_current(c, 0));
+		nc_policy_pause(&c->policy, now);
+		c->began = 0;
+		c->positive = false;
+		c->state = NC_INHIBIT;
+		c->stamp = c->ops->now(c->ctx);
+		c->valid = true;
+		return 0;
+	}
 	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
 			   c->voltage_ceiling, &voltage, &state);
 	TRY(target);
@@ -734,7 +753,7 @@ static bool sleep_ready(struct nc_controller *c)
 	case NC_CHARGING: case NC_COOL: case NC_COLD: case NC_WARM:
 	case NC_PRECHARGE: case NC_FULL: case NC_LIMIT: case NC_THERMAL:
 	case NC_REQUEST: case NC_QUALIFY: case NC_CELL_WAIT: case NC_VOLTAGE_WAIT:
-	case NC_TIMEOUT: case NC_BATTERY_WAIT:
+	case NC_TIMEOUT: case NC_BATTERY_WAIT: case NC_INHIBIT:
 		return true;
 	default:
 		return false;

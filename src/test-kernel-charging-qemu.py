@@ -48,16 +48,23 @@ b=/sys/class/power_supply/np545-battery
 [ "$(cat "$b/cycle_count")" = 42 ] || fail bat_cycle_count
 [ "$(cat "$b/time_to_empty_now")" = 7200 ] || fail bat_tte
 [ "$(cat "$b/time_to_full_now")" = 2700 ] || fail bat_ttf
+[ "$(cat "$b/voltage_max_design")" = 8760000 ] || fail bat_vmax_design
+[ "$(cat "$b/power_now")" = 31718400 ] || fail bat_power_now
 [ "$(cat "$b/technology")" = "Li-ion" ] || fail bat_tech
 [ "$(cat "$b/health")" = "Good" ] || fail bat_health
+[ "$(cat "$b/serial_number")" = "1234" ] || fail bat_serial
+[ "$(cat "$b/charge_control_end_threshold")" = 100 ] || fail bat_ext_end
+[ "$(cat "$b/charge_control_start_threshold")" = 95 ] || fail bat_ext_start
+grep -q '^\[auto\] inhibit-charge$' "$b/charge_behaviour" || fail bat_ext_beh_default
 [ -d /sys/class/typec/port0/port0-partner ] || fail typec_port0_partner
+grep -q 'led_red=255/0 led_green=0/0' "$s/registers" || fail led_charging
 cat "$s/registers"
 echo precharge > "$s/scenario"
 wait_value "$p/constant_charge_current" 512000
 grep -q '^charging-precharge error=0 stop_error=0 target_mA=512$' "$c/control_state" || fail precharge_state
 echo cold > "$s/scenario"
+wait_value "$c/control_state" "charging-cold error=0 stop_error=0 target_mA=512"
 wait_value "$p/constant_charge_current" 512000
-grep -q '^charging-cold error=0 stop_error=0 target_mA=512$' "$c/control_state" || fail cold_state
 echo cool > "$s/scenario"
 wait_value "$p/constant_charge_current" 1216000
 grep -q '^charging-cool error=0 stop_error=0 target_mA=1216$' "$c/control_state" || fail cool_state
@@ -74,6 +81,7 @@ wait_value "$p/constant_charge_voltage" 8304000
 echo hot46 > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 grep -q '^temperature-wait ' "$c/control_state" || fail hot46_stop
+grep -q 'led_red=255/500 led_green=0/0' "$s/registers" || fail led_hot46_blink
 echo cool40 > "$s/scenario"
 wait_value "$p/constant_charge_current" 1856000
 echo deep > "$s/scenario"
@@ -111,23 +119,35 @@ wait_value "$p/constant_charge_voltage" 8760000
 echo full > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 wait_value "$p/status" Full
+grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_full
 sleep 3
 grep -q 'target=0.*option_writes=0' "$s/registers" || fail full_hold
 # Actual timer/qualification path, not a mocked policy function.
 echo 95 > "$s/scenario"
 wait_value "$p/constant_charge_current" 3776000
-echo 65 > "$p/charge_control_end_threshold"
+echo 65 > "$b/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 0
-wait_value "$p/charge_control_start_threshold" 60
-if echo 49 > "$p/charge_control_end_threshold"; then fail invalid_limit_low; fi
+wait_value "$b/charge_control_start_threshold" 60
+wait_value "$p/charge_control_end_threshold" 65
+grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_limit
+if echo 49 > "$b/charge_control_end_threshold"; then fail invalid_limit_low; fi
 if echo 101 > "$p/charge_control_end_threshold"; then fail invalid_limit_high; fi
-echo 100 > "$p/charge_control_end_threshold"
+echo 100 > "$b/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 3776000
+echo inhibit-charge > "$b/charge_behaviour"
+wait_value "$p/constant_charge_current" 0
+grep -q '^inhibit-wait ' "$c/control_state" || fail inhibit_state
+grep -q '^auto \[inhibit-charge\]$' "$b/charge_behaviour" || fail inhibit_sysfs
+grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_inhibit
+echo auto > "$b/charge_behaviour"
+wait_value "$p/constant_charge_current" 3776000
+grep -q '^\[auto\] inhibit-charge$' "$b/charge_behaviour" || fail inhibit_clear_sysfs
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
 wait_value "$p/voltage_now" 0
 wait_value "$p/current_now" 0
 [ ! -e /sys/class/typec/port0/port0-partner ] || fail typec_port0_detached
+grep -q 'led_red=0/0 led_green=0/0' "$s/registers" || fail led_detached
 # The real disconnected PD chip can stop ACKing I2C; sysfs must remain fresh.
 echo quiet > "$s/scenario"
 sleep 5
@@ -172,6 +192,12 @@ wait_value "$p/input_current_limit" 2000000
 wait_value "$p/constant_charge_current" 3776000
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
+echo 9v2a-up > "$s/scenario"
+wait_value "$p/voltage_max" 15000000
+wait_value "$p/input_current_limit" 2300000
+wait_value "$p/constant_charge_current" 3776000
+echo detach > "$s/scenario"
+wait_value "$p/online" 0
 echo 20v-stepdown > "$s/scenario"
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/input_current_limit" 2300000
@@ -208,10 +234,15 @@ wait_value "$p/constant_charge_voltage" 8696000
 # Real remove/reprobe must release GPIO, bus addresses, work and standard device.
 rmmod np545_charger
 [ ! -e "$p" ] || fail stale_supply
-grep -q 'target=0.*option_writes=0 adc_opt=8192 ' "$s/registers" || fail unload_zero
+[ ! -e "$b/charge_behaviour" ] || fail stale_bat_ext
+grep -q 'target=0.*option_writes=0 adc_opt=8192 .*led_red=0/0 led_green=0/0' "$s/registers" || fail unload_zero
+echo opt-e70c > "$s/scenario"
 insmod /np545_charger.ko charge_limit=80
 wait_value "$p/constant_charge_current" 0
+wait_value "$b/charge_control_end_threshold" 80
 wait_value "$p/charge_control_end_threshold" 80
+grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_e70c_limit
+echo opt-e70e > "$s/scenario"
 rmmod np545_charger
 rmmod np545_charge_sim
 rmmod np545_battery
@@ -228,12 +259,15 @@ echo peer-glitch > "$s/scenario"
 sleep 4
 wait_value "$c/active_port" ic10
 wait_value "$p/constant_charge_current" 3776000
-# M3: Simultaneous dual-sink tie (15V/3A vs 15V/3A) keeps active ic10 uninterrupted.
+# M3: Simultaneous dual-sink tie (15V/3A vs 15V/3A) keeps active ic10 uninterrupted and both Type-C partners visible.
 echo peer-tie > "$s/scenario"
 sleep 5
 wait_value "$c/active_port" ic10
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/constant_charge_current" 3776000
+[ -d /sys/class/typec/port0/port0-partner ] || fail typec_tie_port0_partner
+[ -d /sys/class/typec/port1/port1-partner ] || fail typec_tie_port1_partner
+[ "$(cat /sys/class/typec/port1/port1-partner/supports_usb_power_delivery)" = yes ] || fail typec_tie_port1_pd
 # M3: Stronger standby peer (12V/3A 36W > 15V/3A 34.5W) pre-negotiates with SW=0 then break-before-make switches.
 echo peer-stronger > "$s/scenario"
 wait_value "$c/active_port" ic19
@@ -241,6 +275,7 @@ wait_value "$p/voltage_max" 12000000
 wait_value "$p/input_current_limit" 3000000
 wait_value "$p/constant_charge_current" 3776000
 [ -d /sys/class/typec/port1/port1-partner ] || fail typec_port1_partner
+[ -d /sys/class/typec/port0/port0-partner ] || fail typec_standby_port0_partner
 grep -q 'both_switches_on=0 iin_while_charging=0' "$s/registers" || fail dual_bbm_invariants
 # M3: Unplugging active ic19 fails over seamlessly to standby ic10 (already 15V/3A).
 echo unplug-active > "$s/scenario"
@@ -248,6 +283,8 @@ wait_value "$c/active_port" ic10
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/input_current_limit" 2300000
 wait_value "$p/constant_charge_current" 3776000
+[ ! -e /sys/class/typec/port1/port1-partner ] || fail typec_unplugged_port1_stale
+[ -d /sys/class/typec/port0/port0-partner ] || fail typec_failover_port0_partner
 # M3: Hardware double-switch conflict safely stops charging and disables standby switch.
 echo both-sw-on > "$s/scenario"
 sleep 3
