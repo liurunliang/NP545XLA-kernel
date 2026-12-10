@@ -1,6 +1,7 @@
 [Unit]
-Description=Blank the NP545XLA backlight on lid close and during system suspend
+Description=NP545XLA backlight control and lid/sleep blanking
 ConditionKernelCommandLine=np545.lid_edge=1
+Before=display-manager.service
 
 [Service]
 Type=oneshot

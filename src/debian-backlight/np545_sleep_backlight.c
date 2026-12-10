@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Lid and sleep backlight quirk for the NP545XLA USB lid-edge trial. */
+/* Standard backlight control and lid/sleep blanking for the Samsung NP545XLA. */
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/module.h>
@@ -22,6 +23,7 @@ enum light_state { IDLE, BLANKED, NEEDS_RESTORE };
 struct np545_backlight {
 	struct device *dev;
 	struct regmap *map;
+	struct backlight_device *bd;
 	struct mutex lock;
 	struct device_node *keys_node;
 	struct input_handler handler;
@@ -33,6 +35,7 @@ struct np545_backlight {
 	bool pm_suspended;
 	bool disarmed;
 	u16 original;
+	u16 pending_word;
 	enum light_state state;
 };
 
@@ -123,7 +126,6 @@ static int restore(struct np545_backlight *light, const char *reason)
 
 static int blank(struct np545_backlight *light, const char *reason)
 {
-	u16 raw;
 	int ret;
 
 	if (light->state == BLANKED)
@@ -131,16 +133,10 @@ static int blank(struct np545_backlight *light, const char *reason)
 	ret = verify_channel(light->map);
 	if (ret)
 		return ret;
-	if (light->state == IDLE) {
-		ret = read_duty(light->map, &raw);
-		if (ret)
-			return ret;
-		if (!try_module_get(THIS_MODULE))
-			return -EBUSY;
-		light->original = raw;
-	}
-	/* A failed restore can leave zero in the peripheral. Keep the original
-	 * word across a retry or a second blank reason, even for duty zero.
+	if (light->state == IDLE && !try_module_get(THIS_MODULE))
+		return -EBUSY;
+	/* Keep light->original authoritative across user brightness updates,
+	 * retries, and repeated blank reasons, even for duty zero.
 	 */
 	light->state = NEEDS_RESTORE;
 	ret = set_duty(light->map, light->original & ~DUTY_MASK);
@@ -187,10 +183,95 @@ out:
 	return ret;
 }
 
-static int check_target(struct np545_backlight *light, const char *reason)
+static int probe_read_target(struct np545_backlight *light, const char *reason)
 {
-	return verify_channel(light->map);
+	int ret = verify_channel(light->map);
+
+	if (!ret)
+		ret = read_duty(light->map, &light->original);
+	return ret;
 }
+
+static int apply_pending_word(struct np545_backlight *light, const char *reason)
+{
+	int ret = verify_channel(light->map);
+
+	if (!ret)
+		ret = set_duty(light->map, light->pending_word);
+	return ret;
+}
+
+static int read_current_duty(struct np545_backlight *light, const char *reason)
+{
+	u16 raw;
+	int ret = read_duty(light->map, &raw);
+
+	return ret ? ret : (int)(raw & DUTY_MASK);
+}
+
+/* Lock order: bd->update_lock -> bd->ops_lock -> light->lock. Never call into
+ * the backlight core while holding light->lock.
+ */
+static int np545_bl_update_status(struct backlight_device *bd)
+{
+	struct np545_backlight *light = bl_get_data(bd);
+	u16 duty = backlight_get_brightness(bd) & DUTY_MASK;
+	u16 word;
+	int ret = 0;
+
+	mutex_lock(&light->lock);
+	if (light->disarmed) {
+		ret = -ENODEV;
+		goto out;
+	}
+	word = (light->original & ~DUTY_MASK) | duty;
+	if (light->pm_suspended || READ_ONCE(light->lid_closed)) {
+		/* Keep hardware blanked during lid closure or s2idle while
+		 * remembering the user's new target for open/resume.
+		 */
+		light->original = word;
+		goto out;
+	}
+	if (light->state != IDLE) {
+		light->original = word;
+		ret = while_bus_active(light, restore, "backlight");
+		goto out;
+	}
+	light->pending_word = word;
+	ret = while_bus_active(light, apply_pending_word, "backlight");
+	if (!ret)
+		light->original = word;
+out:
+	mutex_unlock(&light->lock);
+	return ret;
+}
+
+static int np545_bl_get_brightness(struct backlight_device *bd)
+{
+	struct np545_backlight *light = bl_get_data(bd);
+	int ret;
+
+	mutex_lock(&light->lock);
+	if (light->state == BLANKED || light->pm_suspended) {
+		ret = 0;
+	} else if (light->disarmed) {
+		ret = light->original & DUTY_MASK;
+	} else {
+		ret = while_bus_active(light, read_current_duty, "get_brightness");
+		if (ret < 0)
+			ret = light->original & DUTY_MASK;
+	}
+	mutex_unlock(&light->lock);
+	return ret;
+}
+
+/* Do not set BL_CORE_SUSPENDRESUME: np545_pm owns suspend/complete ordering
+ * so gpio-keys resamples SW_LID before brightening.
+ */
+static const struct backlight_ops np545_bl_ops = {
+	.update_status = np545_bl_update_status,
+	.get_brightness = np545_bl_get_brightness,
+};
 
 static int reconcile(struct np545_backlight *light, const char *reason)
 {
@@ -470,12 +551,35 @@ static const struct input_device_id lid_ids[] = {
 	}, { }
 };
 
+static void teardown_lid(struct np545_backlight *light, const char *reason)
+{
+	mutex_lock(&light->lock);
+	stop_lid_work(light);
+	mutex_unlock(&light->lock);
+	input_unregister_handler(&light->handler);
+	cancel_delayed_work_sync(&light->lid_work);
+	of_node_put(light->keys_node);
+
+	mutex_lock(&light->lock);
+	/* A forced parent removal may be the last chance to restore the saved
+	 * word. Normal removal follows a successful disarm and does no PWM I/O.
+	 */
+	if (light->state != IDLE && while_bus_active(light, restore, reason)) {
+		dev_err(light->dev, "PMIC removed before recovery; original PWM word 0x%04x\n",
+			light->original);
+		light->state = IDLE;
+		module_put(THIS_MODULE);
+	}
+	mutex_unlock(&light->lock);
+}
+
 static int __init np545_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device *pmic = dev->parent;
 	struct np545_backlight *light;
 	struct device_node *expected;
+	struct backlight_properties props;
 	int ret;
 
 	expected = of_find_node_by_path("/soc@0/spmi@c440000/pmic@5/pwm");
@@ -501,7 +605,7 @@ static int __init np545_probe(struct platform_device *pdev)
 	spin_lock_init(&light->schedule_lock);
 	INIT_DELAYED_WORK(&light->lid_work, lid_work);
 	platform_set_drvdata(pdev, light);
-	ret = while_bus_active(light, check_target, "probe");
+	ret = while_bus_active(light, probe_read_target, "probe");
 	if (ret)
 		return dev_err_probe(dev, ret, "board PWM signature mismatch or unreadable\n");
 	light->keys_node = of_find_node_by_path("/gpio-keys");
@@ -516,33 +620,35 @@ static int __init np545_probe(struct platform_device *pdev)
 		.disconnect = lid_disconnect,
 	};
 	ret = input_register_handler(&light->handler);
-	if (ret)
+	if (ret) {
 		of_node_put(light->keys_node);
-	return ret;
+		return ret;
+	}
+	memset(&props, 0, sizeof(props));
+	props.type = BACKLIGHT_RAW;
+	props.scale = BACKLIGHT_SCALE_LINEAR;
+	props.max_brightness = DUTY_MASK;
+	props.brightness = light->original & DUTY_MASK;
+	props.power = BACKLIGHT_POWER_ON;
+	light->bd = backlight_device_register("np545_backlight", dev, light,
+					      &np545_bl_ops, &props);
+	if (IS_ERR(light->bd)) {
+		ret = PTR_ERR(light->bd);
+		light->bd = NULL;
+		teardown_lid(light, "probe rollback");
+		return dev_err_probe(dev, ret, "failed to register backlight device\n");
+	}
+	dev_info(dev, "registered backlight np545_backlight (initial PWM duty %u/%u)\n",
+		 props.brightness, props.max_brightness);
+	return 0;
 }
 
 static void np545_remove(struct platform_device *pdev)
 {
 	struct np545_backlight *light = platform_get_drvdata(pdev);
 
-	mutex_lock(&light->lock);
-	stop_lid_work(light);
-	mutex_unlock(&light->lock);
-	input_unregister_handler(&light->handler);
-	cancel_delayed_work_sync(&light->lid_work);
-	of_node_put(light->keys_node);
-
-	mutex_lock(&light->lock);
-	/* A forced parent removal may be the last chance to restore the saved
-	 * word. Normal removal follows a successful disarm and does no PWM I/O.
-	 */
-	if (light->state != IDLE && while_bus_active(light, restore, "device removal")) {
-		dev_err(&pdev->dev, "PMIC removed before recovery; original PWM word 0x%04x\n",
-			light->original);
-		light->state = IDLE;
-		module_put(THIS_MODULE);
-	}
-	mutex_unlock(&light->lock);
+	backlight_device_unregister(light->bd);
+	teardown_lid(light, "device removal");
 }
 
 static const struct dev_pm_ops np545_pm = {
@@ -596,4 +702,4 @@ static void __exit np545_exit(void)
 }
 module_exit(np545_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("NP545XLA lid-edge sleep backlight quirk");
+MODULE_DESCRIPTION("NP545XLA standard backlight control and lid/sleep blanking");

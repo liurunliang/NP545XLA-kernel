@@ -2,20 +2,21 @@
 # Build the optional backlight package for the verified 7.0 USB kernel ABI.
 set -euo pipefail
 export PATH="/usr/sbin:/sbin:$PATH" LC_ALL=C
-if [[ $# != 3 || $(dpkg --print-architecture) != arm64 ]]; then
-    echo "Usage (Debian arm64): $0 KERNEL_BUILD DIAG_ARTIFACTS OUTPUT_DIR" >&2
+if [[ $# != 3 && $# != 4 || $(dpkg --print-architecture) != arm64 ]]; then
+    echo "Usage (Debian arm64): $0 KERNEL_BUILD DIAG_ARTIFACTS OUTPUT_DIR [BACKLIGHT_C_OR_TARBALL]" >&2
     exit 2
 fi
 obj=$(realpath "$1")
 artifacts=$(realpath "$2")
 mkdir -p "$3"
 out=$(realpath "$3")
+backlight_src=${4:-}
 release=$(cat "$obj/include/config/kernel.release")
 [[ $release == 7.0.0 ]]
 name=np545xla-sleep-backlight
-version=$release-2
+version=$release-3
 deb=${name}_${version}_arm64.deb
-# A build must never replace the accepted -1 manifest or an existing -2.
+# A build must never replace an existing package or manifest in place.
 exec {out_fd}<"$out"
 flock "$out_fd"
 if [[ -e $out/$deb || -e $out/backlight.sha256 ]]; then
@@ -25,21 +26,56 @@ fi
 cmp "$artifacts/Image" "$obj/arch/arm64/boot/Image"
 cmp "$artifacts/kernel.config" "$obj/.config"
 src=$(cd "$(dirname "$0")/debian-backlight" && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 publish=$(mktemp -d "$out/.backlight.XXXXXXXX")
 trap 'rm -rf "$work" "$publish"' EXIT
 cp "$src/np545_sleep_backlight.c" "$work/"
-printf 'obj-m := np545_sleep_backlight.o\n' > "$work/Kbuild"
+ship_backlight_core=0
+if grep -Fxq 'CONFIG_BACKLIGHT_CLASS_DEVICE=m' "$obj/.config"; then
+    ship_backlight_core=1
+    ksrc=$(realpath "$obj/source")
+    if [[ -n $backlight_src && -f $backlight_src && $backlight_src == *.c ]]; then
+        cp "$backlight_src" "$work/backlight.c"
+    elif [[ -n $backlight_src && -f $backlight_src ]]; then
+        tar -xOf "$backlight_src" "linux-7.0/drivers/video/backlight/backlight.c" > "$work/backlight.c"
+    elif [[ -f "$ksrc/drivers/video/backlight/backlight.c" ]]; then
+        cp "$ksrc/drivers/video/backlight/backlight.c" "$work/backlight.c"
+    elif [[ -f "$repo/build/diag-cache/linux-7.0.tar.xz" ]]; then
+        tar -xOf "$repo/build/diag-cache/linux-7.0.tar.xz" "linux-7.0/drivers/video/backlight/backlight.c" > "$work/backlight.c"
+    else
+        echo "CONFIG_BACKLIGHT_CLASS_DEVICE=m requires drivers/video/backlight/backlight.c (pass as 4th arg or keep build/diag-cache/linux-7.0.tar.xz)" >&2
+        exit 1
+    fi
+    [[ -s "$work/backlight.c" ]]
+    printf 'obj-m := backlight.o np545_sleep_backlight.o\n' > "$work/Kbuild"
+elif grep -Fxq 'CONFIG_BACKLIGHT_CLASS_DEVICE=y' "$obj/.config"; then
+    printf 'obj-m := np545_sleep_backlight.o\n' > "$work/Kbuild"
+else
+    echo "Kernel config must enable CONFIG_BACKLIGHT_CLASS_DEVICE" >&2
+    exit 1
+fi
 make -C "$obj" M="$work" ARCH=arm64 W=1 modules
 module=$work/np545_sleep_backlight.ko
-[[ $(modinfo -F vermagic "$module") == "$(modinfo -F vermagic "$obj/drivers/phy/qualcomm/phy-qcom-edp.ko")" ]]
+ref_vermagic=$(modinfo -F vermagic "$obj/drivers/phy/qualcomm/phy-qcom-edp.ko")
+[[ $(modinfo -F vermagic "$module") == "$ref_vermagic" ]]
 [[ -z $(modinfo -F alias "$module") ]]
 grep -aFq 'board lid handler active' "$module"
+grep -aFq 'np545_backlight' "$module"
 nm "$module" | grep -w 'dev_attr_disarm' > /dev/null
+if (( ship_backlight_core )); then
+    bl_core=$work/backlight.ko
+    [[ $(modinfo -F vermagic "$bl_core") == "$ref_vermagic" ]]
+    [[ -z $(modinfo -F depends "$bl_core") ]]
+    [[ $(modinfo -F depends "$module") == backlight ]]
+fi
 
 pkg=$work/package
 mkdir -p "$pkg/DEBIAN"
 install -Dm644 "$module" "$pkg/usr/lib/modules/$release/extra/np545_sleep_backlight.ko"
+if (( ship_backlight_core )); then
+    install -Dm644 "$bl_core" "$pkg/usr/lib/modules/$release/kernel/drivers/video/backlight/backlight.ko"
+fi
 install -Dm644 "$src/$name.service" "$pkg/usr/lib/systemd/system/$name.service"
 install -Dm755 "$src/stop" "$pkg/usr/libexec/$name/stop"
 cat > "$pkg/DEBIAN/control" <<CONTROL
@@ -50,8 +86,9 @@ Priority: optional
 Architecture: arm64
 Depends: kmod
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Description: Opt-in lid and sleep backlight driver for the Samsung NP545XLA
- Blanks the dedicated panel PWM on lid closure and across system suspend.
+Description: Standard backlight control and lid/sleep blanking for Samsung NP545XLA
+ Registers /sys/class/backlight/np545_backlight on SPMI PMIC 0-05 PWM ch4
+ (0xbc00, 9-bit) and blanks the panel on lid closure and during system suspend.
 CONTROL
 # Refuse to replace an in-memory driver with a different module on disk.
 # The incoming preinst also protects upgrades from -1, whose prerm only

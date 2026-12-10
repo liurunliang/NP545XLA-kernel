@@ -149,6 +149,18 @@ src/build-lid-boot.sh output/debian-final/manifest.txt output/adreno/default-men
 
 试验记录见 `output/daily/instant-lid/physical/acceptance.txt`、`kernel.txt` 和 `logind.jsonl`。限时输入采样在现场操作前已结束；上述时间比较使用同一份内核日志的 PWM 读回和睡眠入口，无法据此给出从物理开合到光学亮度变化的精确毫秒数。
 
+##### 标准内屏背光亮度调节（7.0.0-3，2026-12-10）
+
+`7.0.0-3` 在同一 [np545_sleep_backlight.c](../src/debian-backlight/np545_sleep_backlight.c) 模块内直接注册标准背光设备 `/sys/class/backlight/np545_backlight`（`BACKLIGHT_RAW`、`BACKLIGHT_SCALE_LINEAR`、`max_brightness=511`，`0–511` 线性 1:1 映射到 SPMI `0-05` PWM 通道 4 `0xbc00`，支持 `brightness`、`actual_brightness` 和 `bl_power`）：
+
+* **状态机与并发安全**：`probe` 阶段在订阅 `SW_LID` 之前先读取初始 16-bit PWM 寄存器字（高 7 位保留位 + 低 9 位初始占空比）；合盖或 `s2idle` 期间硬件保持占空比 `0`，但允许用户态更新目标亮度并在开盖/唤醒时恢复到最新设定值；不启用 `BL_CORE_SUSPENDRESUME`（由 `np545_pm` 的 `.suspend`/`.complete` 统一控制顺序），卸载时先无锁 `backlight_device_unregister()` 再清理 `lid_work` 与输入处理器。
+* **模块打包与服务顺序**：当前 7.0.0 USB 内核为 `CONFIG_BACKLIGHT_CLASS_DEVICE=m`，[build-debian-backlight.sh](../src/build-debian-backlight.sh) 同批次编出并随包安装 `kernel/drivers/video/backlight/backlight.ko` 与 `extra/np545_sleep_backlight.ko`；[np545xla-sleep-backlight.service](../src/debian-backlight/np545xla-sleep-backlight.service) 增加 `Before=display-manager.service`，确保桌面启动前 `/sys/class/backlight/np545_backlight` 已就绪。宿主机状态机单测见 [test-backlight-mock.py](../src/test-backlight-mock.py)（11 项状态转换、合盖竞态、`bl_power`、`NEEDS_RESTORE`、`disarm` 与卸载断言全部通过）。
+* **实机验收（2026-12-10）**：在运行 `Latest`（`Image-1e11af10…`）的 NP545XLA 上升级至 `np545xla-sleep-backlight 7.0.0-3`（SHA-256 `86d5596f…`）：
+  * `modprobe` 自动拉起 `backlight.ko` 与 `np545_sleep_backlight.ko`，初始化读回 `256/511`；sysfs 扫阶 `128 → 64 → 384 → 511 → 0 → 256` 均满足 `brightness == actual_brightness == 设定值`，`bl_power=4/0` 正确熄屏与恢复。
+  * 普通用户经 `systemd-logind` D-Bus `SetBrightness` 调光成功，`systemd-backlight@backlight:np545_backlight.service` 自动拉起；KDE Plasma 6 Wayland 的 `plasma-powerdevil` 识别为 `display0`（`"Label": "Built-in Screen"`, `"IsInternal": true`）并通过 PowerDevil D-Bus 实时联动硬件；Xfce / Wayland 桌面滑块与 `brightnessctl` 均直接走同一标准接口。
+  * 设定自定义亮度 `360/511` 后执行 8 秒 `rtcwake + systemctl suspend`（`s2idle` `success=1, fail=0`），内核日志确认 `PM suspend: verified PWM duty 0 (saved 360)` → `PM resume: restored PWM duty 360`，唤醒后读回 `brightness=360`、`actual_brightness=360`；服务停启热重载亦正确承接当前亮度。
+  * 全程复核兄弟节点 `/soc@0/spmi@c440000/pmic@5/led-controller` 下的 `red:charging`、`green:charging`、`blue:status`（`255 [np545-charger-idle]`），均未受干扰。
+
 ## 启动探测日志
 
 这台机器的键盘异常报告可在一秒内覆盖原来的内核缓冲区。日用入口将缓冲区设为 16 MiB。在三星 Debian 上安装限时记录服务并启用，下一次该入口开机时，前三分钟的驱动探测信息会保存到内存中的 `/run/np545xla-daily-probe.log`。
