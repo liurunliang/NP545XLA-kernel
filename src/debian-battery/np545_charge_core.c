@@ -691,6 +691,7 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		c->valid = true;
 		return 0;
 	}
+	c->policy.start_limit = c->start_limit;
 	target = nc_decide(&c->policy, &c->sample, c->ops->now(c->ctx), c->limit,
 			   c->voltage_ceiling, &voltage, &state);
 	TRY(target);

@@ -55,9 +55,10 @@ b=/sys/class/power_supply/np545-battery
 [ "$(cat "$b/serial_number")" = "1234" ] || fail bat_serial
 [ "$(cat "$b/charge_control_end_threshold")" = 100 ] || fail bat_ext_end
 [ "$(cat "$b/charge_control_start_threshold")" = 95 ] || fail bat_ext_start
+[ "$(cat "$p/charge_control_start_threshold")" = 95 ] || fail supply_start
 grep -q '^\[auto\] inhibit-charge$' "$b/charge_behaviour" || fail bat_ext_beh_default
 [ -d /sys/class/typec/port0/port0-partner ] || fail typec_port0_partner
-grep -q 'led_red=255/0 led_green=0/0' "$s/registers" || fail led_charging
+grep -q 'led_red=255/0 led_green=0/0 led_blue=0/0' "$s/registers" || fail led_charging
 cat "$s/registers"
 echo precharge > "$s/scenario"
 wait_value "$p/constant_charge_current" 512000
@@ -81,7 +82,7 @@ wait_value "$p/constant_charge_voltage" 8304000
 echo hot46 > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 grep -q '^temperature-wait ' "$c/control_state" || fail hot46_stop
-grep -q 'led_red=255/500 led_green=0/0' "$s/registers" || fail led_hot46_blink
+grep -q 'led_red=255/500 led_green=0/0 led_blue=0/0' "$s/registers" || fail led_hot46_blink
 echo cool40 > "$s/scenario"
 wait_value "$p/constant_charge_current" 1856000
 echo deep > "$s/scenario"
@@ -119,7 +120,7 @@ wait_value "$p/constant_charge_voltage" 8760000
 echo full > "$s/scenario"
 wait_value "$p/constant_charge_current" 0
 wait_value "$p/status" Full
-grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_full
+grep -q 'led_red=0/0 led_green=255/0 led_blue=0/0' "$s/registers" || fail led_full
 sleep 3
 grep -q 'target=0.*option_writes=0' "$s/registers" || fail full_hold
 # Actual timer/qualification path, not a mocked policy function.
@@ -128,17 +129,27 @@ wait_value "$p/constant_charge_current" 3776000
 echo 65 > "$b/charge_control_end_threshold"
 wait_value "$p/constant_charge_current" 0
 wait_value "$b/charge_control_start_threshold" 60
+wait_value "$p/charge_control_start_threshold" 60
 wait_value "$p/charge_control_end_threshold" 65
-grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_limit
+grep -q 'led_red=0/0 led_green=255/0 led_blue=0/0' "$s/registers" || fail led_limit
+echo 75 > "$b/charge_control_start_threshold"
+echo 80 > "$b/charge_control_end_threshold"
+wait_value "$b/charge_control_start_threshold" 75
+wait_value "$b/charge_control_end_threshold" 80
+echo 55 > "$b/charge_control_start_threshold"
+wait_value "$b/charge_control_start_threshold" 55
+if echo 96 > "$b/charge_control_start_threshold"; then fail invalid_start_high; fi
 if echo 49 > "$b/charge_control_end_threshold"; then fail invalid_limit_low; fi
 if echo 101 > "$p/charge_control_end_threshold"; then fail invalid_limit_high; fi
+echo 0 > "$b/charge_control_start_threshold"
 echo 100 > "$b/charge_control_end_threshold"
+wait_value "$b/charge_control_start_threshold" 95
 wait_value "$p/constant_charge_current" 3776000
 echo inhibit-charge > "$b/charge_behaviour"
 wait_value "$p/constant_charge_current" 0
 grep -q '^inhibit-wait ' "$c/control_state" || fail inhibit_state
 grep -q '^auto \[inhibit-charge\]$' "$b/charge_behaviour" || fail inhibit_sysfs
-grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_inhibit
+grep -q 'led_red=0/0 led_green=255/0 led_blue=0/0' "$s/registers" || fail led_inhibit
 echo auto > "$b/charge_behaviour"
 wait_value "$p/constant_charge_current" 3776000
 grep -q '^\[auto\] inhibit-charge$' "$b/charge_behaviour" || fail inhibit_clear_sysfs
@@ -147,7 +158,7 @@ wait_value "$p/online" 0
 wait_value "$p/voltage_now" 0
 wait_value "$p/current_now" 0
 [ ! -e /sys/class/typec/port0/port0-partner ] || fail typec_port0_detached
-grep -q 'led_red=0/0 led_green=0/0' "$s/registers" || fail led_detached
+grep -q 'led_red=0/0 led_green=0/0 led_blue=255/0' "$s/registers" || fail led_detached
 # The real disconnected PD chip can stop ACKing I2C; sysfs must remain fresh.
 echo quiet > "$s/scenario"
 sleep 5
@@ -212,6 +223,17 @@ grep -q 'target=0 ' "$s/registers" || fail twenty_v_only_zero
 echo detach-quiet > "$s/scenario"
 wait_value "$p/online" 0
 grep -q '^waiting-input error=0' "$c/control_state" || fail quiet_fault_unlock
+grep -q 'led_red=0/0 led_green=0/0 led_blue=255/0' "$s/registers" || fail pre_sleep_blue_led
+# Offline battery s2idle must turn Blue OFF in noirq and restore Blue on wake.
+if [ -e /sys/power/pm_test ]; then
+    echo detach > "$s/scenario"
+    echo enabled > /sys/class/rtc/rtc0/device/power/wakeup
+    echo s2idle > /sys/power/mem_sleep
+    echo +2 > /sys/class/rtc/rtc0/wakealarm
+    echo mem > /sys/power/state
+    [ "$(cat /sys/module/np545_charge_sim/parameters/sleep_led_errors)" = 0 ] || fail battery_sleep_led
+    grep -q 'led_red=0/0 led_green=0/0 led_blue=255/0' "$s/registers" || fail battery_resume_led
+fi
 echo 15 > "$s/scenario"
 wait_value "$p/voltage_max" 15000000
 wait_value "$p/constant_charge_current" 3776000
@@ -224,6 +246,7 @@ wait_value "$p/constant_charge_current" 3776000
 echo fault > "$s/scenario"
 sleep 2
 grep -q fault-latched "$c/control_state" || fail fault_latch
+grep -q 'led_red=255/500' "$s/registers" || fail led_fault_blink
 grep -q 'target=0' "$s/registers" || fail fault_zero
 echo detach > "$s/scenario"
 wait_value "$p/online" 0
@@ -235,13 +258,13 @@ wait_value "$p/constant_charge_voltage" 8696000
 rmmod np545_charger
 [ ! -e "$p" ] || fail stale_supply
 [ ! -e "$b/charge_behaviour" ] || fail stale_bat_ext
-grep -q 'target=0.*option_writes=0 adc_opt=8192 .*led_red=0/0 led_green=0/0' "$s/registers" || fail unload_zero
+grep -q 'target=0.*option_writes=0 adc_opt=8192 .*led_red=0/0 led_green=0/0 led_blue=0/0' "$s/registers" || fail unload_zero
 echo opt-e70c > "$s/scenario"
 insmod /np545_charger.ko charge_limit=80
 wait_value "$p/constant_charge_current" 0
 wait_value "$b/charge_control_end_threshold" 80
 wait_value "$p/charge_control_end_threshold" 80
-grep -q 'led_red=0/0 led_green=255/0' "$s/registers" || fail led_e70c_limit
+grep -q 'led_red=0/0 led_green=255/0 led_blue=0/0' "$s/registers" || fail led_e70c_limit
 echo opt-e70e > "$s/scenario"
 rmmod np545_charger
 rmmod np545_charge_sim
@@ -377,6 +400,7 @@ if [ "$case_id" = 6 ]; then echo none > /sys/power/pm_test; fi
 [ "$(cat "$m/sleep_suspend")" = 1 ] || fail repeated_normal_suspend
 [ "$(cat "$m/sleep_resume")" = 1 ] || fail repeated_normal_resume
 [ "$(cat "$m/sleep_target_errors")" = 0 ] || fail charge_stopped_in_sleep
+[ "$(cat "$m/sleep_led_errors")" = 0 ] || fail led_wrong_in_sleep
 case "$case_id" in
     1) rounds=3;;
     2) rounds=4;;
@@ -387,10 +411,12 @@ esac
 if [ "$case_id" = 3 ]; then
     grep -q fault-latched "$c/control_state" || fail missing_fault
     grep -q 'target=0' "$s/registers" || fail fault_did_not_stop
+    grep -q 'led_red=255/500 led_green=0/0 led_blue=0/0' "$s/registers" || fail sleep_fault_led_blink
     [ "$(cat "$m/sleep_zero_writes")" = 1 ] || fail fault_stop_count
 else
     [ "$(cat "$m/sleep_zero_writes")" = 0 ] || fail intermediate_stop
     [ "$(cat "$p/constant_charge_current")" = 3776000 ] || fail final_current
+    grep -q 'led_red=255/0 led_green=0/0 led_blue=0/0' "$s/registers" || fail sleep_resume_led
 fi
 grep -q 'option_writes=0 .*selections=0' "$s/registers" || fail firmware_parameters_rewritten
 [ -z "$(cat "$r/wakealarm")" ] || fail leftover_alarm

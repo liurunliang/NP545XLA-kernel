@@ -1,6 +1,7 @@
 [Unit]
 Description=Load NP545XLA kernel charging and persistent charge limit
 After=systemd-modules-load.service
+Before=upower.service np545-battery-sample.service
 ConditionPathExists=/sys/firmware/devicetree/base/compatible
 
 [Service]

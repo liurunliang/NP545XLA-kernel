@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -46,9 +47,17 @@ class LoaderTests(unittest.TestCase):
         p = self.root/name.lstrip('/'); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(data)
 
     def run_command(self, args, **kwargs):
+        if args[0] == 'rmmod':
+            self.calls.append(args)
+            shutil.rmtree(self.root/'sys/module'/args[1])
+            return
+        if args[0] == 'modprobe':
+            self.calls.append(args)
+            return
         self.assertEqual(args[0], 'insmod'); self.calls.append(args)
         name = Path(args[1]).stem.replace('-', '_')
         self.put('/sys/module/'+name+'/notes/.note.gnu.build-id', b'note-'+name.encode())
+        (self.root/'sys/module'/name/'holders').mkdir(parents=True, exist_ok=True)
         if 'dual_port=1' in args:
             self.put('/sys/module/np545_charger/parameters/dual_port', b'Y')
         if name == 'np545_charger' and self.bind_driver:
@@ -165,7 +174,7 @@ class LoaderTests(unittest.TestCase):
         loader.main(); self.assertEqual(self.calls[-1][-1], 'charge_limit=100')
 
     def test_optional_led_modules_follow_dt_node(self):
-        dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/pwm/led@1'
+        dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/led-controller/led@1'
         opt = []
         for fname, name in (('led-class-multicolor.ko', 'led_class_multicolor'),
                             ('leds-qcom-lpg.ko', 'leds_qcom_lpg')):
@@ -180,6 +189,64 @@ class LoaderTests(unittest.TestCase):
         loader.main()
         self.assertEqual(len(self.calls), 5)
         self.assertEqual(Path(self.calls[-1][1]).name, 'leds-qcom-lpg.ko')
+
+    def test_replaces_known_stock_battery_module(self):
+        self.assertIn('dbd467a62480f1e013066dc8ee329a5ef3f53852b8711c96ff27bb298a091bca',
+                      loader.KNOWN_REPLACEABLE['np545_battery'])
+        stock_note = b'stock-gauge-note'
+        self.put('/sys/module/np545_battery/notes/.note.gnu.build-id', stock_note)
+        (self.root/'sys/module/np545_battery/holders').mkdir(parents=True, exist_ok=True)
+        with patch.object(loader, 'KNOWN_REPLACEABLE', {'np545_battery': {self.sha(stock_note)}}):
+            loader.main()
+        self.assertEqual([c[0] for c in self.calls], ['rmmod', 'insmod', 'insmod', 'insmod'])
+        self.assertEqual(self.calls[0], ['rmmod', 'np545_battery'])
+        self.assertEqual([Path(c[1]).name for c in self.calls[1:]],
+                         ['np545_battery.ko', 'rtc_pm8xxx.ko', 'np545_charger.ko'])
+
+    def test_unknown_loaded_note_not_replaced(self):
+        self.put('/sys/module/np545_battery/notes/.note.gnu.build-id', b'unknown-note')
+        (self.root/'sys/module/np545_battery/holders').mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(RuntimeError):
+            loader.main()
+        self.assertFalse(self.calls)
+
+    def test_loaded_battery_with_holders_not_replaced(self):
+        stock_note = b'stock-gauge-note'
+        self.put('/sys/module/np545_battery/notes/.note.gnu.build-id', stock_note)
+        (self.root/'sys/module/np545_battery/holders/np545_charger').mkdir(parents=True, exist_ok=True)
+        with patch.object(loader, 'KNOWN_REPLACEABLE', {'np545_battery': {self.sha(stock_note)}}):
+            with self.assertRaises(RuntimeError):
+                loader.main()
+        self.assertFalse(self.calls)
+
+    def test_loaded_battery_with_charger_present_not_replaced(self):
+        stock_note = b'stock-gauge-note'
+        self.put('/sys/module/np545_battery/notes/.note.gnu.build-id', stock_note)
+        (self.root/'sys/module/np545_battery/holders').mkdir(parents=True, exist_ok=True)
+        (self.root/'sys/module/np545_charger').mkdir(parents=True, exist_ok=True)
+        with patch.object(loader, 'KNOWN_REPLACEABLE', {'np545_battery': {self.sha(stock_note)}}):
+            with self.assertRaises(RuntimeError):
+                loader.main()
+        self.assertFalse(self.calls)
+
+    def test_restores_stock_battery_if_replacement_insmod_fails(self):
+        stock_note = b'stock-gauge-note'
+        self.put('/sys/module/np545_battery/notes/.note.gnu.build-id', stock_note)
+        (self.root/'sys/module/np545_battery/holders').mkdir(parents=True, exist_ok=True)
+
+        def fail_insmod(args, **kwargs):
+            if args[0] == 'insmod' and Path(args[1]).name == 'np545_battery.ko':
+                self.calls.append(args)
+                raise loader.subprocess.CalledProcessError(1, args)
+            return self.run_command(args, **kwargs)
+
+        with patch.object(loader, 'KNOWN_REPLACEABLE', {'np545_battery': {self.sha(stock_note)}}):
+            with patch.object(loader.subprocess, 'run', side_effect=fail_insmod):
+                with self.assertRaises(loader.subprocess.CalledProcessError):
+                    loader.main()
+        self.assertEqual(self.calls[0], ['rmmod', 'np545_battery'])
+        self.assertEqual(self.calls[1][0], 'insmod')
+        self.assertEqual(self.calls[2], ['modprobe', 'np545_battery'])
 
 
 if __name__ == '__main__':

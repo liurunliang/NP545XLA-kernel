@@ -846,6 +846,22 @@ static void p1_tests(void)
 	CHECK(!step(&f, &c, 0));
 	f.regs[0x12] = 0xe70a;
 	CHECK(step(&f, &c, 1000) == -ESTALE && !c.target && c.fault == -ESTALE);
+
+	/* Custom start_limit: holds above start_limit (e.g. 60/80 holds at 70%), recharges at <= 60%. */
+	setup(&f, &c, 12000);
+	c.limit = 80; c.start_limit = 60; f.sample.capacity = 80;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_LIMIT && !c.target);
+	f.sample.capacity = 70;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_LIMIT && !c.target);
+	f.sample.capacity = 60;
+	CHECK(!step(&f, &c, 1000)); CHECK(c.state == NC_QUALIFY && !c.target);
+	for (i = 0; i < 30; i++) CHECK(!step(&f, &c, 1000));
+	CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	/* start_limit=0 reverts to default limit - 5 hysteresis (95% for 100%). */
+	CHECK(nc_effective_start(100, 0) == 95);
+	CHECK(nc_effective_start(80, 75) == 75);
+	CHECK(nc_effective_start(65, 75) == 60);
+	CHECK(nc_effective_start(80, 60) == 60);
 }
 #ifndef NC_SHARED_TEST
 int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); p1_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }

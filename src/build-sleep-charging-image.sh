@@ -31,6 +31,7 @@ if [[ $maintenance == --sleep-attach || $maintenance == --dual-input ]]; then
 fi
 if [[ $maintenance == --dual-input ]]; then
     patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-dual-input-wake.patch"
+    patch --batch --fuzz=0 -p1 -d "$out/overlay" < "$repo/patches/linux-7.0-s2idle-active-input-wake.patch"
 fi
 if [[ $maintenance == --sleep-attach || $maintenance == --dual-input || $maintenance == --usb-retention ]]; then
     extra=drivers/clk/qcom/gcc-sc8180x.c

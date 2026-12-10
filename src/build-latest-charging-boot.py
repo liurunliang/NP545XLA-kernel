@@ -73,12 +73,19 @@ def main():
     subprocess.run(['fdtput', '-t', 's', str(candidate_dt), pin_state, 'pins', 'gpio121', 'gpio122'], check=True)
     lpg_leds = False
     if a.led_modules is not None:
-        lpg = '/soc@0/spmi@c440000/pmic@5/pwm'
-        assert subprocess.check_output(['fdtget', str(candidate_dt), lpg, 'compatible'], text=True).strip() == 'qcom,pmc8180c-lpg'
-        for reg, color, func, trig in (
-            (1, 1, 'charging', 'np545-charger-charging'),
-            (2, 2, 'charging', 'np545-charger-full'),
-            (3, 3, 'status', None),
+        pwm = '/soc@0/spmi@c440000/pmic@5/pwm'
+        assert subprocess.check_output(['fdtget', str(candidate_dt), pwm, 'compatible'], text=True).strip() == 'qcom,pmc8180c-lpg'
+        lpg = '/soc@0/spmi@c440000/pmic@5/led-controller'
+        subprocess.run(['fdtput', '-c', str(candidate_dt), lpg], check=True)
+        subprocess.run(['fdtput', '-t', 's', str(candidate_dt), lpg, 'compatible', 'qcom,pmc8180c-lpg'], check=True)
+        subprocess.run(['fdtput', '-t', 'u', str(candidate_dt), lpg, '#address-cells', '1'], check=True)
+        subprocess.run(['fdtput', '-t', 'u', str(candidate_dt), lpg, '#size-cells', '0'], check=True)
+        subprocess.run(['fdtput', '-t', 'u', str(candidate_dt), lpg, '#pwm-cells', '2'], check=True)
+        subprocess.run(['fdtput', '-t', 's', str(candidate_dt), lpg, 'status', 'okay'], check=True)
+        for reg, color, func, trig, state in (
+            (1, 1, 'charging', 'np545-charger-charging', 'off'),
+            (2, 2, 'charging', 'np545-charger-full', 'off'),
+            (3, 3, 'status', 'np545-charger-idle', 'on'),
         ):
             node = f'{lpg}/led@{reg}'
             subprocess.run(['fdtput', '-c', str(candidate_dt), node], check=True)
@@ -87,7 +94,7 @@ def main():
             subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'function', func], check=True)
             if trig:
                 subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'linux,default-trigger', trig], check=True)
-            subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'default-state', 'off'], check=True)
+            subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'default-state', state], check=True)
         lpg_leds = True
     dt_hash = digest(candidate_dt)
     dt_path = f'/boot/latestcharge-{dt_hash}.dtb'
@@ -221,7 +228,7 @@ fi
             ))
     optional_modules = []
     if lpg_leds:
-        led_dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/pwm/led@1'
+        led_dt = '/proc/device-tree/soc@0/spmi@c440000/pmic@5/led-controller/led@1'
         for filename, name in (
             ('qcom-pbs.ko', 'qcom_pbs'),
             ('led-class-multicolor.ko', 'led_class_multicolor'),

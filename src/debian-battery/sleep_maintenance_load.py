@@ -5,6 +5,12 @@ import json
 from pathlib import Path
 import subprocess
 
+KNOWN_REPLACEABLE = {
+    'np545_battery': {
+        'dbd467a62480f1e013066dc8ee329a5ef3f53852b8711c96ff27bb298a091bca',
+    },
+}
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -30,13 +36,28 @@ def main():
         if digest(module) != item['sha256']:
             raise RuntimeError('module file changed: '+item['file'])
         sysmodule = Path('/sys/module')/item['name']
+        restorable = False
+        if sysmodule.exists():
+            note_sha = digest(sysmodule/'notes/.note.gnu.build-id')
+            holders = sysmodule/'holders'
+            if (note_sha != item['note_sha256'] and
+                    note_sha in KNOWN_REPLACEABLE.get(item['name'], ()) and
+                    holders.is_dir() and not any(holders.iterdir()) and
+                    not Path('/sys/module/np545_charger').exists()):
+                subprocess.run(['rmmod', item['name']], check=True, timeout=20)
+                restorable = True
         if not sysmodule.exists():
             args = ['insmod', str(module)]
             if item['name'] == 'np545_charger':
                 args.append('charge_limit='+str(limit))
                 if meta.get('marker') in ('np545.dualport=1', 'np545.dualwake=1', 'np545.latestcharge=1'):
                     args.append('dual_port=1')
-            subprocess.run(args, check=True, timeout=20)
+            try:
+                subprocess.run(args, check=True, timeout=20)
+            except BaseException:
+                if restorable and not sysmodule.exists():
+                    subprocess.run(['modprobe', item['name']], timeout=20)
+                raise
         if digest(sysmodule/'notes/.note.gnu.build-id') != item['note_sha256']:
             raise RuntimeError('loaded module differs: '+item['name'])
     if meta.get('marker') in ('np545.dualport=1', 'np545.dualwake=1', 'np545.latestcharge=1'):

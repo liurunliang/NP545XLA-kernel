@@ -173,7 +173,7 @@ int nc_decide(struct nc_policy *p, const struct nc_sample *s, u64 now,
 	if (requested < 64 || !s->request_mv)
 		p->request_hold = true;
 	timeout_blocked = p->timeout_hold && s->capacity > p->timeout_soc - 5;
-	if ((p->hold && (is_full || s->capacity > limit - 5)) ||
+	if ((p->hold && (is_full || s->capacity > nc_effective_start(limit, p->start_limit))) ||
 	    (p->thermal_hold && (s->temp < 100 || s->temp > NC_HOT_RESUME_TEMP)) ||
 	    timeout_blocked || requested < 64 || !s->request_mv) {
 		p->qualified = 0;

@@ -88,6 +88,10 @@ struct np545_charger {
 	bool maintenance_registered, maintenance_resumed;
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
 	bool watching_input;
+#ifdef S2IDLE_MAINTENANCE_ACTIVE_INPUT_WAKE
+	bool watching_active;
+	enum pd_port active_watch_port;
+#endif
 	bool input_entered_noirq;
 #endif
 	unsigned int test_cycles;
@@ -117,9 +121,11 @@ struct np545_charger {
 	struct mutex led_lock;
 	struct led_trigger trig_charging;
 	struct led_trigger trig_full;
+	struct led_trigger trig_idle;
+	struct led_classdev *led_cdev[3];
 	bool leds_registered;
-	u8 led_chg_state, led_full_state;
-	u8 led_chg_applied, led_full_applied;
+	u8 led_chg_state, led_full_state, led_idle_state;
+	u8 led_chg_applied, led_full_applied, led_idle_applied;
 #endif
 };
 
@@ -739,12 +745,10 @@ static int typec_init(struct np545_charger *c) { return 0; }
 #if IS_ENABLED(CONFIG_LEDS_TRIGGERS)
 static void led_apply_cdev(struct led_classdev *led_cdev, u8 mode)
 {
-	unsigned long on = NC_LED_BLINK_MS, off = NC_LED_BLINK_MS;
-
 	if (mode == NC_LED_ON)
 		led_set_brightness(led_cdev, LED_FULL);
 	else if (mode == NC_LED_BLINK)
-		led_blink_set(led_cdev, &on, &off);
+		led_blink_set_nosleep(led_cdev, NC_LED_BLINK_MS, NC_LED_BLINK_MS);
 	else
 		led_set_brightness(led_cdev, LED_OFF);
 }
@@ -754,8 +758,23 @@ static int led_charging_activate(struct led_classdev *led_cdev)
 	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
 					       trig_charging);
 
+	mutex_lock(&c->led_lock);
+	c->led_cdev[0] = led_cdev;
 	led_apply_cdev(led_cdev, READ_ONCE(c->led_chg_state));
+	mutex_unlock(&c->led_lock);
+	flush_work(&led_cdev->set_brightness_work);
 	return 0;
+}
+
+static void led_charging_deactivate(struct led_classdev *led_cdev)
+{
+	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
+					       trig_charging);
+
+	mutex_lock(&c->led_lock);
+	if (c->led_cdev[0] == led_cdev)
+		c->led_cdev[0] = NULL;
+	mutex_unlock(&c->led_lock);
 }
 
 static int led_full_activate(struct led_classdev *led_cdev)
@@ -763,15 +782,55 @@ static int led_full_activate(struct led_classdev *led_cdev)
 	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
 					       trig_full);
 
+	mutex_lock(&c->led_lock);
+	c->led_cdev[1] = led_cdev;
 	led_apply_cdev(led_cdev, READ_ONCE(c->led_full_state));
+	mutex_unlock(&c->led_lock);
+	flush_work(&led_cdev->set_brightness_work);
 	return 0;
 }
 
-static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full)
+static void led_full_deactivate(struct led_classdev *led_cdev)
+{
+	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
+					       trig_full);
+
+	mutex_lock(&c->led_lock);
+	if (c->led_cdev[1] == led_cdev)
+		c->led_cdev[1] = NULL;
+	mutex_unlock(&c->led_lock);
+}
+
+static int led_idle_activate(struct led_classdev *led_cdev)
+{
+	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
+					       trig_idle);
+
+	mutex_lock(&c->led_lock);
+	c->led_cdev[2] = led_cdev;
+	led_apply_cdev(led_cdev, READ_ONCE(c->led_idle_state));
+	mutex_unlock(&c->led_lock);
+	flush_work(&led_cdev->set_brightness_work);
+	return 0;
+}
+
+static void led_idle_deactivate(struct led_classdev *led_cdev)
+{
+	struct np545_charger *c = container_of(led_cdev->trigger, struct np545_charger,
+					       trig_idle);
+
+	mutex_lock(&c->led_lock);
+	if (c->led_cdev[2] == led_cdev)
+		c->led_cdev[2] = NULL;
+	mutex_unlock(&c->led_lock);
+}
+
+static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full, u8 *idle)
 {
 	*chg = NC_LED_OFF;
 	*full = NC_LED_OFF;
-	if (!c->suspended && !c->removing) {
+	*idle = NC_LED_OFF;
+	if (!c->removing) {
 		switch (c->core.state) {
 		case NC_CHARGING:
 		case NC_COOL:
@@ -792,6 +851,9 @@ static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full)
 				*full = NC_LED_ON;
 			break;
 		case NC_FAULT:
+			if (c->core.fault == -ENOLINK)
+				break; /* input link lost (e.g. unplug): not a battery/thermal fault */
+			fallthrough;
 		case NC_BATTERY_WAIT:
 		case NC_THERMAL:
 			*chg = NC_LED_BLINK;
@@ -799,15 +861,18 @@ static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full)
 		default:
 			break;
 		}
+		if (!c->suspended && *chg == NC_LED_OFF && *full == NC_LED_OFF)
+			*idle = NC_LED_ON;
 	}
 	WRITE_ONCE(c->led_chg_state, *chg);
 	WRITE_ONCE(c->led_full_state, *full);
+	WRITE_ONCE(c->led_idle_state, *idle);
 }
 
-static void led_apply_trigger(struct led_trigger *trig, u8 prev, u8 next)
+static bool led_apply_trigger(struct led_trigger *trig, u8 prev, u8 next)
 {
 	if (prev == next)
-		return;
+		return false;
 	if (next == NC_LED_OFF) {
 		led_trigger_event(trig, LED_OFF);
 	} else if (next == NC_LED_ON) {
@@ -817,16 +882,26 @@ static void led_apply_trigger(struct led_trigger *trig, u8 prev, u8 next)
 	} else {
 		led_trigger_blink(trig, NC_LED_BLINK_MS, NC_LED_BLINK_MS);
 	}
+	return true;
 }
 
-static void leds_sync(struct np545_charger *c, u8 chg, u8 full)
+static void leds_sync(struct np545_charger *c, u8 chg, u8 full, u8 idle)
 {
+	bool dirty[3];
+	int i;
+
 	mutex_lock(&c->led_lock);
 	if (c->leds_registered) {
-		led_apply_trigger(&c->trig_charging, c->led_chg_applied, chg);
-		led_apply_trigger(&c->trig_full, c->led_full_applied, full);
+		dirty[0] = led_apply_trigger(&c->trig_charging, c->led_chg_applied, chg);
+		dirty[1] = led_apply_trigger(&c->trig_full, c->led_full_applied, full);
+		dirty[2] = led_apply_trigger(&c->trig_idle, c->led_idle_applied, idle);
 		c->led_chg_applied = chg;
 		c->led_full_applied = full;
+		c->led_idle_applied = idle;
+		for (i = 0; i < 3; i++) {
+			if (dirty[i] && c->led_cdev[i])
+				flush_work(&c->led_cdev[i]->set_brightness_work);
+		}
 	}
 	mutex_unlock(&c->led_lock);
 }
@@ -834,20 +909,33 @@ static void leds_sync(struct np545_charger *c, u8 chg, u8 full)
 static void leds_cleanup(void *data)
 {
 	struct np545_charger *c = data;
+	bool registered;
+	int i;
 
 	mutex_lock(&c->led_lock);
-	if (c->leds_registered) {
+	registered = c->leds_registered;
+	if (registered) {
+		c->leds_registered = false;
 		WRITE_ONCE(c->led_chg_state, NC_LED_OFF);
 		WRITE_ONCE(c->led_full_state, NC_LED_OFF);
+		WRITE_ONCE(c->led_idle_state, NC_LED_OFF);
 		led_trigger_event(&c->trig_charging, LED_OFF);
 		led_trigger_event(&c->trig_full, LED_OFF);
-		led_trigger_unregister(&c->trig_full);
-		led_trigger_unregister(&c->trig_charging);
-		c->leds_registered = false;
+		led_trigger_event(&c->trig_idle, LED_OFF);
+		for (i = 0; i < 3; i++) {
+			if (c->led_cdev[i])
+				flush_work(&c->led_cdev[i]->set_brightness_work);
+		}
 		c->led_chg_applied = NC_LED_OFF;
 		c->led_full_applied = NC_LED_OFF;
+		c->led_idle_applied = NC_LED_OFF;
 	}
 	mutex_unlock(&c->led_lock);
+	if (registered) {
+		led_trigger_unregister(&c->trig_idle);
+		led_trigger_unregister(&c->trig_full);
+		led_trigger_unregister(&c->trig_charging);
+	}
 }
 
 static int leds_init(struct np545_charger *c)
@@ -857,8 +945,13 @@ static int leds_init(struct np545_charger *c)
 	mutex_init(&c->led_lock);
 	c->trig_charging.name = "np545-charger-charging";
 	c->trig_charging.activate = led_charging_activate;
+	c->trig_charging.deactivate = led_charging_deactivate;
 	c->trig_full.name = "np545-charger-full";
 	c->trig_full.activate = led_full_activate;
+	c->trig_full.deactivate = led_full_deactivate;
+	c->trig_idle.name = "np545-charger-idle";
+	c->trig_idle.activate = led_idle_activate;
+	c->trig_idle.deactivate = led_idle_deactivate;
 	ret = led_trigger_register(&c->trig_charging);
 	if (ret)
 		return ret;
@@ -867,26 +960,44 @@ static int leds_init(struct np545_charger *c)
 		led_trigger_unregister(&c->trig_charging);
 		return ret;
 	}
+	ret = led_trigger_register(&c->trig_idle);
+	if (ret) {
+		led_trigger_unregister(&c->trig_full);
+		led_trigger_unregister(&c->trig_charging);
+		return ret;
+	}
 	c->leds_registered = true;
 	return devm_add_action_or_reset(c->dev, leds_cleanup, c);
 }
 #else
-static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full)
+static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full, u8 *idle)
 {
 	*chg = NC_LED_OFF;
 	*full = NC_LED_OFF;
+	*idle = NC_LED_OFF;
 }
-static void leds_sync(struct np545_charger *c, u8 chg, u8 full) {}
+static void leds_sync(struct np545_charger *c, u8 chg, u8 full, u8 idle) {}
 static void leds_cleanup(void *data) {}
 static int leds_init(struct np545_charger *c) { return 0; }
 #endif
+
+static void log_link_failure_locked(struct np545_charger *c, const char *where)
+{
+	const struct nc_link_failure *f = &c->core.link_failure;
+
+	if (c->core.state != NC_FAULT || c->core.fault != -ENOLINK || !f->check)
+		return;
+	dev_warn(c->dev, "%s link failure: %s pd=0x%08x expected_mV=%d observed_mV=%d ac=%d switches=%d battery_mA=%d\n",
+		 where, f->check, f->pd_state, f->expected_mv, f->observed_mv,
+		 f->ac_present, f->switches, f->battery_ma);
+}
 
 static void poll(struct work_struct *work)
 {
 	struct np545_charger *c = container_of(to_delayed_work(work), struct np545_charger, work);
 	enum nc_state before;
 	bool attached[2], pd[2], sync = false;
-	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -895,12 +1006,14 @@ static void poll(struct work_struct *work)
 	before = c->core.state;
 	ret = awake_step(c, false);
 	adc_poll(c);
-	if (before != c->core.state)
+	if (before != c->core.state) {
 		dev_info(c->dev, "%s target=%d mA input=%d mV error=%d stop=%d\n",
 			 nc_state_name(c->core.state), c->core.target, c->core.pd.mv,
 			 ret, c->core.stop_error);
+		log_link_failure_locked(c, "awake");
+	}
 	typec_snapshot_locked(c, attached, pd);
-	leds_snapshot_locked(c, &led_chg, &led_full);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	sync = true;
 	power_supply_changed(c->supply);
 	queue_delayed_work(system_freezable_wq, &c->work, HZ);
@@ -908,14 +1021,14 @@ out:
 	mutex_unlock(&c->lock);
 	if (sync) {
 		typec_sync(c, attached, pd);
-		leds_sync(c, led_chg, led_full);
+		leds_sync(c, led_chg, led_full, led_idle);
 	}
 }
 static irqreturn_t event_irq(int irq, void *data)
 {
 	struct np545_charger *c = data;
 	bool detached = false, attached[2], pd[2], sync = false;
-	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	u64 now = clock_ms(c);
 	enum pd_port port = irq == c->irq[IC19] ? IC19 : IC10;
 	int ret;
@@ -925,7 +1038,11 @@ static irqreturn_t event_irq(int irq, void *data)
 	 * wake. Bus access waits for the coordinator after resume_early.
 	 */
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
-	if (c->suspended && c->watching_input && !c->removing) {
+	if (c->suspended && (c->watching_input
+#ifdef S2IDLE_MAINTENANCE_ACTIVE_INPUT_WAKE
+	    || c->watching_active
+#endif
+	    ) && !c->removing) {
 		/* TLMM latches falling edges even while masked. If a replay
 		 * reaches us before suspend_device_irqs(), a released pin means
 		 * there is no unacknowledged IC10 event. Never filter a hardware
@@ -957,11 +1074,12 @@ static irqreturn_t event_irq(int irq, void *data)
 		c->core.state = NC_FAULT;
 		c->core.valid = false;
 		dev_err_ratelimited(c->dev, "PD interrupt failed: %d stop=%d\n", ret, c->core.stop_error);
+		log_link_failure_locked(c, "irq");
 	} else {
 		awake_step(c, detached);
 	}
 	typec_snapshot_locked(c, attached, pd);
-	leds_snapshot_locked(c, &led_chg, &led_full);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	sync = true;
 	mod_delayed_work(system_freezable_wq, &c->work, HZ);
 	power_supply_changed(c->supply);
@@ -969,7 +1087,7 @@ out:
 	mutex_unlock(&c->lock);
 	if (sync) {
 		typec_sync(c, attached, pd);
-		leds_sync(c, led_chg, led_full);
+		leds_sync(c, led_chg, led_full, led_idle);
 	}
 	return IRQ_HANDLED;
 }
@@ -995,7 +1113,7 @@ static int get_prop(struct power_supply *psy, enum power_supply_property prop,
 		goto out;
 	}
 	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD) {
-		val->intval = core->limit - 5;
+		val->intval = nc_effective_start(core->limit, core->start_limit);
 		goto out;
 	}
 	if (!core->valid || clock_ms(c) - core->stamp > 3000 || c->suspended) {
@@ -1045,7 +1163,25 @@ static int apply_charge_limit(struct np545_charger *c, int limit)
 	if (limit < NC_MIN_LIMIT || limit > NC_MAX_LIMIT)
 		return -EINVAL;
 	mutex_lock(&c->lock);
+	if (c->core.start_limit && c->core.start_limit == c->core.limit - 5)
+		c->core.start_limit = 0;
 	c->core.limit = limit;
+	if (!c->suspended && !c->removing)
+		mod_delayed_work(system_freezable_wq, &c->work, 0);
+	mutex_unlock(&c->lock);
+	if (c->supply)
+		power_supply_changed(c->supply);
+	if (c->battery)
+		power_supply_changed(c->battery);
+	return 0;
+}
+
+static int apply_start_limit(struct np545_charger *c, int start)
+{
+	if (start < 0 || start > NC_MAX_LIMIT - 5)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	c->core.start_limit = start;
 	if (!c->suspended && !c->removing)
 		mod_delayed_work(system_freezable_wq, &c->work, 0);
 	mutex_unlock(&c->lock);
@@ -1083,13 +1219,16 @@ static int set_prop(struct power_supply *psy, enum power_supply_property prop,
 {
 	struct np545_charger *c = power_supply_get_drvdata(psy);
 
-	if (prop != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
-		return -EINVAL;
-	return apply_charge_limit(c, val->intval);
+	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+		return apply_charge_limit(c, val->intval);
+	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		return apply_start_limit(c, val->intval);
+	return -EINVAL;
 }
 static int writable_prop(struct power_supply *psy, enum power_supply_property prop)
 {
-	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
+	       prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
 }
 static const struct power_supply_desc supply_desc = {
 	.name = "np545-usb-c", .type = POWER_SUPPLY_TYPE_USB,
@@ -1117,7 +1256,7 @@ static int bat_ext_get_prop(struct power_supply *psy,
 		val->intval = c->core.limit;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		val->intval = c->core.limit - 5;
+		val->intval = nc_effective_start(c->core.limit, c->core.start_limit);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		val->intval = c->core.inhibit ?
@@ -1141,6 +1280,8 @@ static int bat_ext_set_prop(struct power_supply *psy,
 
 	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
 		return apply_charge_limit(c, val->intval);
+	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		return apply_start_limit(c, val->intval);
 	if (prop == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
 		return apply_charge_behaviour(c, val->intval);
 	return -EINVAL;
@@ -1150,7 +1291,8 @@ static int bat_ext_writable_prop(struct power_supply *psy,
 				 const struct power_supply_ext *ext, void *data,
 				 enum power_supply_property prop)
 {
-	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
+	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
 	       prop == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 }
 
@@ -1333,6 +1475,7 @@ static void unwatch_input(void *data)
 static int watch_input(void *data)
 {
 	struct np545_charger *c = data;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -1372,7 +1515,9 @@ static int watch_input(void *data)
 	}
 	if (ret < 0)
 		dev_info(c->dev, "sleep input: idle check failed %d\n", ret);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	if (ret <= 0)
 		return ret;
 
@@ -1407,6 +1552,7 @@ static int watch_input(void *data)
 static bool input_attached_irq(void *data, int irq, bool rtc_armed)
 {
 	struct np545_charger *c = data;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -1417,7 +1563,9 @@ static bool input_attached_irq(void *data, int irq, bool rtc_armed)
 		 c->core.sample.current_ma, ret, c->core.stop_error);
 	if (c->core.stop_error)
 		pm_system_wakeup();
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	return !ret;
 }
 
@@ -1428,6 +1576,65 @@ static bool input_attached(void *data, bool rtc_armed)
 	return input_attached_irq(c, c->irq[IC10], rtc_armed);
 }
 
+#ifdef S2IDLE_MAINTENANCE_ACTIVE_INPUT_WAKE
+static void unwatch_active(void *data)
+{
+	struct np545_charger *c = data;
+	enum pd_port port;
+
+	mutex_lock(&c->lock);
+	port = c->active_watch_port;
+	mutex_unlock(&c->lock);
+	if (c->irq[port]) {
+		synchronize_irq(c->irq[port]);
+		disable_irq(c->irq[port]);
+		disable_irq_wake(c->irq[port]);
+	}
+	mutex_lock(&c->lock);
+	c->watching_active = false;
+	mutex_unlock(&c->lock);
+}
+
+static int watch_active(void *data)
+{
+	struct np545_charger *c = data;
+	enum pd_port port;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (!c->suspended || c->removing || c->test_cycles ||
+	    !device_may_wakeup(c->dev) || !c->core.sleeping) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
+	port = c->port;
+	if (!c->irq[port]) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
+	ret = enable_irq_wake(c->irq[port]);
+	if (ret) {
+		mutex_unlock(&c->lock);
+		return 0;
+	}
+	c->active_watch_port = port;
+	mutex_unlock(&c->lock);
+
+	enable_irq(c->irq[port]);
+	synchronize_irq(c->irq[port]);
+	mutex_lock(&c->lock);
+	WRITE_ONCE(c->input_entered_noirq, false);
+	c->watching_active = true;
+	mutex_unlock(&c->lock);
+	ret = c->gpio[port] ? gpiod_get_value_cansleep(c->gpio[port]) : 1;
+	if (ret <= 0) {
+		unwatch_active(c);
+		return 0;
+	}
+	return 1;
+}
+#endif
+
 static void release_input_wakeup(void *data)
 {
 	device_init_wakeup(data, false);
@@ -1437,6 +1644,7 @@ static void release_input_wakeup(void *data)
 static bool maintenance_begin(void *data)
 {
 	struct np545_charger *c = data;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 
 	mutex_lock(&c->lock);
@@ -1455,12 +1663,15 @@ static bool maintenance_begin(void *data)
 #endif
 	if (c->test_cycles == 1)
 		dev_info(c->dev, "single-cycle test: prepare returned %d\n", ret);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	return !ret;
 }
 static bool maintenance_again(void *data)
 {
 	struct np545_charger *c = data;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	bool repeat;
 	int ret;
 
@@ -1473,13 +1684,17 @@ static bool maintenance_again(void *data)
 		 c->maintenance_cycles, nc_state_name(c->core.state), c->core.pd.mv,
 		 c->core.target, c->core.sample.current_ma, c->core.sample.temp,
 		 ret, c->core.stop_error, c->core.voltage);
+	log_link_failure_locked(c, "sleep");
 	repeat = !ret && (!c->test_cycles || c->maintenance_cycles < c->test_cycles);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	return repeat;
 }
 static int maintenance_end(void *data, bool resuming)
 {
 	struct np545_charger *c = data;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	bool detached = false;
 	int ret = 0;
 
@@ -1511,7 +1726,9 @@ static int maintenance_end(void *data, bool resuming)
 	if (c->test_cycles)
 		dev_info(c->dev, "%s-cycle test: end resuming=%d cycles=%u ret=%d\n",
 			 c->test_cycles == 1 ? "single" : "two", resuming, c->maintenance_cycles, ret);
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	return ret;
 }
 static void unregister_maintenance(void *data)
@@ -1602,7 +1819,7 @@ static int probe(struct platform_device *pdev)
 #endif
 	{
 		bool attached[2], pd[2];
-		u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF;
+		u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 
 		mutex_lock(&c->lock);
 		if (c->irq[IC19])
@@ -1611,10 +1828,10 @@ static int probe(struct platform_device *pdev)
 		if (!ret) awake_step(c, detached);
 		else { nc_stop(&c->core); c->core.fault = ret; c->core.state = NC_FAULT; }
 		typec_snapshot_locked(c, attached, pd);
-		leds_snapshot_locked(c, &led_chg, &led_full);
+		leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 		mutex_unlock(&c->lock);
 		typec_sync(c, attached, pd);
-		leds_sync(c, led_chg, led_full);
+		leds_sync(c, led_chg, led_full, led_idle);
 	}
 #ifdef NP545_S2IDLE_MAINTENANCE
 	c->maintenance_ops = (struct s2idle_maintenance_ops) {
@@ -1632,6 +1849,10 @@ static int probe(struct platform_device *pdev)
 	c->maintenance_ops.input_irq = c->irq[IC10];
 	c->maintenance_ops.watch_input = watch_input;
 	c->maintenance_ops.unwatch_input = unwatch_input;
+#ifdef S2IDLE_MAINTENANCE_ACTIVE_INPUT_WAKE
+	c->maintenance_ops.watch_active = watch_active;
+	c->maintenance_ops.unwatch_active = unwatch_active;
+#endif
 	c->maintenance_ops.attached = input_attached;
 #endif
 #ifdef S2IDLE_MAINTENANCE_DUAL_INPUT
@@ -1669,7 +1890,7 @@ static void shutdown_driver(struct platform_device *pdev) { remove_driver(pdev);
 static int suspend_driver(struct device *dev)
 {
 	struct np545_charger *c = dev_get_drvdata(dev);
-	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF;
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 	disable_input_irqs(c);
 	mutex_lock(&c->lock);
@@ -1677,10 +1898,8 @@ static int suspend_driver(struct device *dev)
 	c->peer_errors = 0;
 	reset_peer_state(c);
 	clear_peer_presence(c);
-	leds_snapshot_locked(c, &led_chg, &led_full);
 	adc_disable(c, true);
 	mutex_unlock(&c->lock);
-	leds_sync(c, led_chg, led_full);
 	cancel_delayed_work_sync(&c->work);
 #ifdef NP545_S2IDLE_MAINTENANCE
 	mutex_lock(&c->lock);
@@ -1696,12 +1915,20 @@ static int suspend_driver(struct device *dev)
 		0 : nc_suspend(&c->core);
 	if (c->test_cycles && !c->maintenance_registered && !ret)
 		ret = -ENODEV;
+	if (ret)
+		c->suspended = false;
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
 #else
-	mutex_lock(&c->lock); ret = nc_suspend(&c->core); mutex_unlock(&c->lock);
+	mutex_lock(&c->lock);
+	ret = nc_suspend(&c->core);
+	if (ret)
+		c->suspended = false;
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
+	mutex_unlock(&c->lock);
 #endif
+	leds_sync(c, led_chg, led_full, led_idle);
 	if (ret) {
-		mutex_lock(&c->lock); c->suspended = false; mutex_unlock(&c->lock);
 		enable_input_irqs(c);
 		queue_delayed_work(system_freezable_wq, &c->work, HZ);
 	}
@@ -1710,6 +1937,7 @@ static int suspend_driver(struct device *dev)
 static int resume_driver(struct device *dev)
 {
 	struct np545_charger *c = dev_get_drvdata(dev);
+	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	bool detached;
 	int ret;
 	mutex_lock(&c->lock);
@@ -1733,7 +1961,9 @@ static int resume_driver(struct device *dev)
 	if (ret) { c->core.fault = ret; c->core.state = NC_FAULT; }
 	else if (!ret && detached) awake_step(c, true);
 	c->suspended = false;
+	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
+	leds_sync(c, led_chg, led_full, led_idle);
 	enable_input_irqs(c);
 	queue_delayed_work(system_freezable_wq, &c->work, 0);
 	return 0;

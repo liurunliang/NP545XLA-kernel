@@ -15,11 +15,12 @@
 
 static unsigned int sleep_case;
 module_param(sleep_case, uint, 0444);
-static unsigned int sleep_suspend, sleep_early, sleep_resume, sleep_target_errors, sleep_zero_writes;
+static unsigned int sleep_suspend, sleep_early, sleep_resume, sleep_target_errors, sleep_led_errors, sleep_zero_writes;
 module_param(sleep_suspend, uint, 0444);
 module_param(sleep_early, uint, 0444);
 module_param(sleep_resume, uint, 0444);
 module_param(sleep_target_errors, uint, 0444);
+module_param(sleep_led_errors, uint, 0444);
 module_param(sleep_zero_writes, uint, 0444);
 static bool sleep_active;
 static DEFINE_MUTEX(lock);
@@ -51,15 +52,16 @@ struct sim_led {
 	unsigned int level;
 	unsigned long blink_on, blink_off;
 };
-static struct sim_led sim_leds[2];
+static struct sim_led sim_leds[3];
 
-static void sim_led_set(struct led_classdev *cdev, enum led_brightness value)
+static int sim_led_set_blocking(struct led_classdev *cdev, enum led_brightness value)
 {
 	struct sim_led *l = container_of(cdev, struct sim_led, cdev);
 
 	WRITE_ONCE(l->level, value);
 	WRITE_ONCE(l->blink_on, 0);
 	WRITE_ONCE(l->blink_off, 0);
+	return 0;
 }
 
 static int sim_led_blink(struct led_classdev *cdev, unsigned long *delay_on,
@@ -329,7 +331,8 @@ static int to_irq(struct gpio_chip *gc, unsigned int offset)
 static void irq_noop(struct irq_data *data) { }
 static int irq_type(struct irq_data *data, unsigned int type) { return 0; }
 static struct irq_chip chip = { .name = "np545-sim", .irq_mask = irq_noop,
-	.irq_unmask = irq_noop, .irq_set_type = irq_type };
+	.irq_unmask = irq_noop, .irq_set_type = irq_type,
+	.flags = IRQCHIP_SKIP_SET_WAKE };
 
 static int active_port_idx(void)
 {
@@ -508,12 +511,13 @@ static ssize_t registers_show(struct device *dev, struct device_attribute *attr,
 {
 	ssize_t len;
 	mutex_lock(&lock);
-	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u adc_opt=%u adc_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d led_red=%u/%lu led_green=%u/%lu\n",
+	len = sysfs_emit(buf, "mv=%d target=%u voltage=%u input=%u options=%u option_writes=%u adc_opt=%u adc_writes=%u selections=%u wrong_port_writes=%u both_switches_on=%u iin_while_charging=%u sw0=%d sw1=%d led_red=%u/%lu led_green=%u/%lu led_blue=%u/%lu\n",
 			 port_mv(&ports[active_port_idx()]), regs[0x14], regs[0x15], regs[0x3f],
 			 regs[0x12], writes[0x12], regs[0x35], writes[0x35], selections, wrong_port_writes,
 			 both_switches_on, iin_while_charging, ports[0].sw, ports[1].sw,
 			 READ_ONCE(sim_leds[0].level), READ_ONCE(sim_leds[0].blink_on),
-			 READ_ONCE(sim_leds[1].level), READ_ONCE(sim_leds[1].blink_on));
+			 READ_ONCE(sim_leds[1].level), READ_ONCE(sim_leds[1].blink_on),
+			 READ_ONCE(sim_leds[2].level), READ_ONCE(sim_leds[2].blink_on));
 	mutex_unlock(&lock);
 	return len;
 }
@@ -541,6 +545,24 @@ static int sim_suspend_noirq(struct device *dev)
 			sleep_target_errors++;
 		if (sleep_case == 2 && sleep_early < 2 && READ_ONCE(regs[0x14]))
 			sleep_target_errors++;
+		if (sleep_case == 2 && sleep_early < 2) {
+			if (READ_ONCE(sim_leds[0].level) != 0 ||
+			    READ_ONCE(sim_leds[1].level) != LED_FULL ||
+			    READ_ONCE(sim_leds[1].blink_on) != 0 ||
+			    READ_ONCE(sim_leds[2].level) != 0)
+				sleep_led_errors++;
+		} else {
+			if (READ_ONCE(sim_leds[0].level) != LED_FULL ||
+			    READ_ONCE(sim_leds[0].blink_on) != 0 ||
+			    READ_ONCE(sim_leds[1].level) != 0 ||
+			    READ_ONCE(sim_leds[2].level) != 0)
+				sleep_led_errors++;
+		}
+	} else if (!any_switch_on()) {
+		if (READ_ONCE(sim_leds[0].level) != 0 ||
+		    READ_ONCE(sim_leds[1].level) != 0 ||
+		    READ_ONCE(sim_leds[2].level) != 0)
+			sleep_led_errors++;
 	}
 	if (second_port)
 		i2c_mark_adapter_suspended(&second_bus);
@@ -641,18 +663,29 @@ static int __init sim_init(void)
 	sim_leds[0].cdev.name = "sim-red:charging";
 	sim_leds[0].cdev.max_brightness = LED_FULL;
 	sim_leds[0].cdev.default_trigger = "np545-charger-charging";
-	sim_leds[0].cdev.brightness_set = sim_led_set;
+	sim_leds[0].cdev.brightness_set_blocking = sim_led_set_blocking;
 	sim_leds[0].cdev.blink_set = sim_led_blink;
 	sim_leds[1].cdev.name = "sim-green:charging";
 	sim_leds[1].cdev.max_brightness = LED_FULL;
 	sim_leds[1].cdev.default_trigger = "np545-charger-full";
-	sim_leds[1].cdev.brightness_set = sim_led_set;
+	sim_leds[1].cdev.brightness_set_blocking = sim_led_set_blocking;
 	sim_leds[1].cdev.blink_set = sim_led_blink;
+	sim_leds[2].cdev.name = "sim-blue:status";
+	sim_leds[2].cdev.max_brightness = LED_FULL;
+	sim_leds[2].cdev.default_trigger = "np545-charger-idle";
+	sim_leds[2].cdev.brightness_set_blocking = sim_led_set_blocking;
+	sim_leds[2].cdev.blink_set = sim_led_blink;
 	ret = led_classdev_register(&pdev->dev, &sim_leds[0].cdev);
 	if (ret)
 		goto led0_err;
 	ret = led_classdev_register(&pdev->dev, &sim_leds[1].cdev);
 	if (ret) {
+		led_classdev_unregister(&sim_leds[0].cdev);
+		goto led0_err;
+	}
+	ret = led_classdev_register(&pdev->dev, &sim_leds[2].cdev);
+	if (ret) {
+		led_classdev_unregister(&sim_leds[1].cdev);
 		led_classdev_unregister(&sim_leds[0].cdev);
 		goto led0_err;
 	}
@@ -680,6 +713,7 @@ driver:
 }
 static void __exit sim_exit(void)
 {
+	led_classdev_unregister(&sim_leds[2].cdev);
 	led_classdev_unregister(&sim_leds[1].cdev);
 	led_classdev_unregister(&sim_leds[0].cdev);
 	if (second_port) {

@@ -26,7 +26,7 @@ set -e
 r=/sys/class/rtc/rtc0
 echo enabled > "$r/device/power/wakeup"
 echo s2idle > /sys/power/mem_sleep
-for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13 @REARM@; do
+for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13 @REARM@ @ACTIVE@; do
     insmod /test.ko scenario="$scenario"
     p=/sys/module/np545_sleep_pm_test/parameters
     # Cover ordinary systemd-style direct state writes and pre-saved counts.
@@ -50,7 +50,7 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13 @REARM@; do
         continue
     fi
     echo mem > /sys/power/state
-    if [ "$scenario" -lt 7 ] || [ "$scenario" = 12 ]; then
+    if [ "$scenario" -lt 7 ] || [ "$scenario" = 12 ] || [ "$scenario" = 15 ]; then
         [ "$(cat "$p/begins")" = 1 ] || fail "begin scenario=$scenario"
     else
         [ "$(cat "$p/begins")" = 0 ] || fail idle_started_rtc
@@ -70,10 +70,15 @@ for scenario in 0 1 2 3 4 5 6 @INPUT@ 12 13 @REARM@; do
         7|10) want=1; early=2;;
         9) want=2; early=4;;
         14) want=1; early=3;;
+        15) want=2; early=2;;
         *) want=0; early=1;;
     esac
     [ "$(cat "$p/cycles")" = "$want" ] || fail "cycles scenario=$scenario got=$(cat "$p/cycles")"
     [ "$(cat "$p/early")" = "$early" ] || fail "early scenario=$scenario"
+    if [ "$scenario" = 15 ]; then
+        [ "$(cat "$p/active_watches")" = 2 ] || fail "active_watches got=$(cat "$p/active_watches")"
+        [ "$(cat "$p/active_unwatches")" = 2 ] || fail "active_unwatches got=$(cat "$p/active_unwatches")"
+    fi
     [ -z "$(cat "$r/wakealarm")" ] || fail alarm_left_enabled
     echo "NS_PM_OK scenario=$scenario cycles=$want"
     rmmod np545_sleep_pm_test
@@ -93,9 +98,11 @@ def main():
     p.add_argument('--input-wake', action='store_true')
     p.add_argument('--dual-input', action='store_true')
     p.add_argument('--input-rearm', action='store_true')
+    p.add_argument('--active-input', action='store_true')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=False)
     cpio.INIT = INIT.replace('@INPUT@', '7 8 9 10 11' if a.dual_input else '7 8 9' if a.input_wake else '')
     cpio.INIT = cpio.INIT.replace('@REARM@', '14' if a.input_rearm else '')
+    cpio.INIT = cpio.INIT.replace('@ACTIVE@', '15' if a.active_input else '')
     ramdisk = a.output.resolve()/'test.cpio'
     ramdisk.write_bytes(cpio.archive({'bin/busybox': a.busybox, 'test.ko': a.module}))
     serial = a.output.resolve()/'serial.log'
@@ -123,6 +130,8 @@ def main():
         expected.extend([('12','3'), ('13','0')])
         if a.input_rearm:
             expected.append(('14','1'))
+        if a.active_input:
+            expected.append(('15','2'))
         assert results == expected, results
         assert trace.count('PM: suspend entry (s2idle)') == len(expected)
         assert trace.count('PM: suspend exit') == len(expected)

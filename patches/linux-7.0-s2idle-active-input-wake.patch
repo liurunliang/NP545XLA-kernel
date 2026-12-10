@@ -1,0 +1,132 @@
+--- a/include/linux/suspend.h	2026-12-04 13:46:06
++++ b/include/linux/suspend.h	2026-12-04 13:46:06
+@@ -612,6 +612,7 @@
+  * Registration/unregistration serialize with system sleep; unregister before
+  * freeing any callback state. begin() must stop its hardware if it declines.
+  */
++#define S2IDLE_MAINTENANCE_ACTIVE_INPUT_WAKE 1
+ #define S2IDLE_MAINTENANCE_INPUT_WAKE 1
+ struct s2idle_maintenance_ops {
+ 	/* Optional offline mode. watch_input returns 1 only with wake armed.
+@@ -623,6 +624,8 @@
+ 	int input_irq;
+ 	int (*watch_input)(void *data);
+ 	void (*unwatch_input)(void *data);
++	int (*watch_active)(void *data);
++	void (*unwatch_active)(void *data);
+ 	bool (*attached)(void *data, bool rtc_armed);
+ 	bool (*begin)(void *data);
+ 	bool (*again)(void *data);
+--- a/kernel/power/suspend.c	2026-12-04 13:46:06
++++ b/kernel/power/suspend.c	2026-12-04 13:46:06
+@@ -67,7 +67,7 @@
+ static atomic_t maintenance_fired;
+ static int maintenance_irq;
+ #define S2IDLE_INPUT_REARMS 4
+-static bool watching_input, parked_input;
++static bool watching_input, watching_active, parked_input;
+ static unsigned int input_rearms;
+ static struct pm_maintenance_wakeup input_wakeup;
+ static int secondary_input_irq;
+@@ -128,6 +128,15 @@
+ 	return ret;
+ }
+ 
++static void maintenance_watch_active(void)
++{
++	if (!maintenance_ops->watch_active ||
++	    !pm_maintenance_checkpoint(&input_wakeup, maintenance_ops->input_dev,
++				       maintenance_ops->input_irq))
++		return;
++	watching_active = maintenance_ops->watch_active(maintenance_ops->data) > 0;
++}
++
+ static int maintenance_begin(void)
+ {
+ 	int ret = maintenance_watch_input();
+@@ -135,8 +144,10 @@
+ 	input_rearms = 0;
+ 	if (ret)
+ 		return ret;
+-	if (maintenance_arm() && maintenance_ops->begin(maintenance_ops->data))
++	if (maintenance_arm() && maintenance_ops->begin(maintenance_ops->data)) {
++		maintenance_watch_active();
+ 		return true;
++	}
+ 	maintenance_cancel();
+ 	/* Sleep is still going ahead, but periodic service is unavailable. */
+ 	return maintenance_ops->end(maintenance_ops->data, false);
+@@ -160,7 +171,7 @@
+ 
+ static bool maintenance_again(void)
+ {
+-	bool armed, accepted;
++	bool armed, accepted, was_watching_active;
+ 	int irq;
+ 
+ 	if (parked_input)
+@@ -176,8 +187,10 @@
+ 			accepted = input_attached_irq(maintenance_ops->data, irq, armed);
+ 		else
+ 			accepted = maintenance_ops->attached(maintenance_ops->data, armed);
+-		if (accepted && armed)
++		if (accepted && armed) {
++			maintenance_watch_active();
+ 			return true;
++		}
+ 		maintenance_cancel();
+ 		if (pm_wakeup_pending())
+ 			return false;
+@@ -192,21 +205,39 @@
+ 		parked_input = true;
+ 		return true;
+ 	}
++	was_watching_active = watching_active;
++	if (watching_active) {
++		maintenance_ops->unwatch_active(maintenance_ops->data);
++		watching_active = false;
++	}
+ 	/* Drain the real RTC handler and its core work before inspecting counts.
+ 	 * No unrelated wake source or already queued RTC client is consumed.
+ 	 */
+ 	synchronize_irq(maintenance_irq);
+ 	flush_work(&maintenance_rtc->irqwork);
+-	if (!atomic_read(&maintenance_fired) || !maintenance_queue_empty() ||
+-	    !pm_maintenance_consume(&maintenance_wakeup))
++	if (atomic_read(&maintenance_fired) && maintenance_queue_empty() &&
++	    pm_maintenance_consume(&maintenance_wakeup)) {
++		/* Periodic RTC maintenance wake. */
++	} else if (was_watching_active && maintenance_consume_input()) {
++		/* Active-charging input IRQ (e.g. instant cable detach). */
++		maintenance_cancel();
++	} else {
+ 		return false;
++	}
+ 	if (!maintenance_ops->again(maintenance_ops->data))
+ 		return maintenance_watch_input() > 0;
+-	return maintenance_arm();
++	if (!maintenance_arm())
++		return false;
++	maintenance_watch_active();
++	return true;
+ }
+ 
+ static void maintenance_end(void)
+ {
++	if (watching_active) {
++		maintenance_ops->unwatch_active(maintenance_ops->data);
++		watching_active = false;
++	}
+ 	if (watching_input) {
+ 		maintenance_ops->unwatch_input(maintenance_ops->data);
+ 		watching_input = false;
+@@ -229,6 +260,9 @@
+ 		return -EINVAL;
+ 	if (ops->watch_input && (!ops->unwatch_input || (!ops->attached && !attached_irq) ||
+ 				 !ops->input_dev || ops->input_irq <= 0))
++		return -EINVAL;
++	if (ops->watch_active && (!ops->unwatch_active ||
++				  !ops->input_dev || ops->input_irq <= 0))
+ 		return -EINVAL;
+ 	flags = lock_system_sleep();
+ 	if (maintenance_ops) {

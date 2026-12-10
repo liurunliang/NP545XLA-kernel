@@ -595,28 +595,45 @@
 
 &pmc8180c_lpg {
 	status = "okay";
+};
 
-	led@1 {
-		reg = <1>;
-		color = <LED_COLOR_ID_RED>;
-		function = LED_FUNCTION_CHARGING;
-		linux,default-trigger = "np545-charger-charging";
-		default-state = "off";
-	};
+/* Separate sibling node so upstream leds-qcom-lpg binds to channels 1-3 +
+ * TRILED (0xb100-0xb300, 0xd000) without colliding with np545-sleep-backlight,
+ * which strictly matches /soc@0/spmi@c440000/pmic@5/pwm for channel 4 (0xbc00).
+ */
+&{/soc@0/spmi@c440000/pmic@5} {
+	pmc8180c_lpg_leds: led-controller {
+		compatible = "qcom,pmc8180c-lpg";
 
-	led@2 {
-		reg = <2>;
-		color = <LED_COLOR_ID_GREEN>;
-		function = LED_FUNCTION_CHARGING;
-		linux,default-trigger = "np545-charger-full";
-		default-state = "off";
-	};
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#pwm-cells = <2>;
 
-	led@3 {
-		reg = <3>;
-		color = <LED_COLOR_ID_BLUE>;
-		function = LED_FUNCTION_STATUS;
-		default-state = "off";
+		status = "okay";
+
+		led@1 {
+			reg = <1>;
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_CHARGING;
+			linux,default-trigger = "np545-charger-charging";
+			default-state = "off";
+		};
+
+		led@2 {
+			reg = <2>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_CHARGING;
+			linux,default-trigger = "np545-charger-full";
+			default-state = "off";
+		};
+
+		led@3 {
+			reg = <3>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_STATUS;
+			linux,default-trigger = "np545-charger-idle";
+			default-state = "on";
+		};
 	};
 };
 

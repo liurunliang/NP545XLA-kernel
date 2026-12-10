@@ -112,9 +112,9 @@ def verify_live_trial(meta):
         raise RuntimeError(f'unexpected i2c5-active-state pins in running DT: {pins}')
     if meta.get('lpg_leds'):
         led_reg = command('fdtget', '/sys/firmware/fdt',
-                          '/soc@0/spmi@c440000/pmic@5/pwm/led@1', 'reg').strip()
+                          '/soc@0/spmi@c440000/pmic@5/led-controller/led@1', 'reg').strip()
         if led_reg != '1':
-            raise RuntimeError(f'unexpected pmc8180c_lpg led@1 reg in running DT: {led_reg}')
+            raise RuntimeError(f'unexpected pmc8180c_lpg_leds led@1 reg in running DT: {led_reg}')
 
 
 def main():
