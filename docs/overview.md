@@ -1,5 +1,7 @@
 # Samsung Galaxy Book Go 5G (NP545XLA) — Linux on SC8180XP
 
+> **Historical research.** This page preserves the earlier Ubuntu/ACPI investigation and its assumptions. For the current Debian USB desktop, hardware acceptance, and remaining limitations as of 2026-12-10, use the [project README](../README.md) and [documentation index](README.md). The older support lists below are not the current project status.
+
 ## The Situation
 
 - **SoC:** Qualcomm Snapdragon 8cx Gen 2 (SC8180XP)

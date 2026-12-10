@@ -1,6 +1,8 @@
 # NP545XLA 电池只读测试
 
-在现有 Debian U 盘的 GRUB 中选择 **Debian 13 - Battery read-only test (Samsung)**。菜单沿用 Lid edge 的内核、盖子中断和背光，默认项仍为 Adreno 日用桌面。测试设备树单独启用三星固件的 IC20 总线（100 kHz，GPIO181/182），只在地址 0x0b 描述电池。[三星 IC20 引脚](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L74500) · [三星电池地址](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L93780)
+在现有 Debian U 盘的 GRUB 中选择 **Debian 13 - Battery read-only test (Samsung)**，可单独验证电池读数和待机测量。该项沿用 Lid edge 的内核、盖子中断和背光。截至 2026-12-10，已升级介质的默认 **Latest (Samsung)** 已整合 `np545_battery` / `np545_charger` 双口内核充电、UPower 1.90.9 可写起止阈值与睡眠维护；本页保留早期只读阶段的构建流程和实测记录。[当前默认项与内核充电](kernel-charging.md)
+
+测试设备树单独启用三星固件的 IC20 总线（100 kHz，GPIO181/182），只在地址 0x0b 描述电池。[三星 IC20 引脚](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L74500) · [三星电池地址](dump/NP545XLA-hw-dump/redisasm/dsdt.dsl#L93780)
 
 驱动只调用 SMBus Read Word 从电池取值。构建时核验编译后的模块引用的总线传输函数。充电芯片地址 0x09 没有设备节点。电量、电压、有符号电流、充放电状态和电池当前单位下的剩余与满充容量通过 Linux power_supply 提供。0 电流且电池自行报告充满时显示 Full，其余 0 电流显示 Not charging。电流的正负反映电池方向；外接适配器是否在线需与现场操作核对。上游 SBS 驱动的部分容量读取路径会切换计量模式，本测试只读取现行单位。[上游驱动](https://github.com/torvalds/linux/blob/v7.0/drivers/power/supply/sbs-battery.c)
 
@@ -33,7 +35,7 @@ src/build-battery-boot.sh output/debian-final/manifest.txt output/camera/boot \
 将软件包、生成的 boot 目录、原 manifest.txt 和新版 install-daily-boot.sh 放到三星 USB Debian，执行：
 
 ```sh
-sudo apt-get install --no-install-recommends ./np545xla-battery-ro_7.0.0-3_arm64.deb
+sudo apt-get install --no-install-recommends ./np545xla-battery-ro_7.0.0-5_arm64.deb
 sudo systemctl daemon-reload
 sudo bash install-daily-boot.sh --battery boot manifest.txt
 ```

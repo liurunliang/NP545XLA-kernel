@@ -614,3 +614,18 @@ boottime 与 monotonic 差值显示实际冻结 308.56 秒，RTC 中断增加 10
 原始证据位于 `output/fast-charge-integrated-20261125/device/`。两次合盖分别对应
 `short/` 和 `long/`，各目录的 `events.jsonl` 保存逐轮日志，`before.json`、`after.json`
 保存合盖前后快照，`result.json` 保存核验结果。
+
+### 双口、主动拔插唤醒与充电灯并入默认 Latest（2026-12-10）
+
+后续在 `--dual-input` 内核中合入 `patches/linux-7.0-s2idle-active-input-wake.patch`
+（增加 `watch_active`/`unwatch_active` 回调，使主动充电期间的 PD/拔线中断可即时唤醒
+`s2idle`，离线 QEMU 协调器覆盖至 scenario 15），并在 `np545_charger` 中增加休眠期充电灯
+控制、对 `-ENOLINK` 链路丢失抑制红灯误闪及 `sleep link failure` 结构化诊断日志。
+
+2026-12-10，在实机 `Image-1e11af10…`（`np545.latestcharge=1`）上完成有界单周期 `s2idle`
+RTC 维护验收（耗时 `32.74 s`，`rtc_irq_delta=1`，`sleep maintenance 1` 录得 `15000 mV` /
+`target=3776 mA` / `actual=2829 mA` / `error=0 stop=0`，背光 PWM `256 → 0 → 256`，USB 根盘
+`usb 2-1` 保持不变，仅内置摄像头 `usb 1-2` 正常 `reset-resume`），并实测休眠中物理拔插
+记录 `sleep link failure: detach-current`、无红灯误闪且重新接入后自动恢复 IC19 快充。
+同日该综合版本已正式晋升为默认 **Debian 13 - Latest (Samsung)** 并通过普通冷重启验收，
+完整产物摘要与回退说明见 [内核充电与 Latest 晋升](kernel-charging.md#双口睡眠维护充电灯与-upower-整合晋升-latest2026-12-10)。

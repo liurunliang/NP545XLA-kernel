@@ -1,6 +1,6 @@
 # NP545XLA 带电启动后的 BQ25710 续充试验
 
-在 Debian U 盘上选择 **BQ25710 charge keepalive test (Samsung)**。开机前把同一充电器接到已经验证的 IC10 对应端口。原 Adreno 日用项是默认入口，原 Battery read-only test 项可用于对照。
+本页保留早期独立续充试验。要复查该策略，在 Debian U 盘上选择 **BQ25710 charge keepalive test (Samsung)**，开机前把同一充电器接到已经验证的 IC10 对应端口；**Battery read-only test** 可用于对照。2026-11-09 阶段曾由用户态 GPIO101 服务接管默认项（[历史热插记录](usb-c-hotplug.md)）；截至 2026-12-10，已升级介质的默认 **Latest (Samsung)** 采用 `np545_charger` 双 USB-C 内核充电、睡眠维护与充电灯方案（[当前实现与晋升记录](kernel-charging.md)）。下方记录中的默认 Adreno 指当时的菜单。
 
 普通版 Galaxy Book Go 的服务定期写入电池请求的充电电压、电流。本机固件已经设好 8,760 mV，TI 手册说明写电流或电压任一寄存器即可刷新看门狗，因此本试验只写 IC20 总线、地址 0x09 的 ChargeCurrent（0x14）。看门狗沿用 175 秒，服务每 45 秒刷新，按 64 mA 向下取整，上限取电池请求与 1,024 mA 中的较低者。协议状态由 IC10 只读采样。[普通版实现](https://github.com/xbill9/linux-arm-adventures/blob/34f76f5cbbe3a78f29b1768180fc323378cf5140/galaxy-book-go/scripts/gbgo-charge) · [TI 手册 §9.3.10.1、§9.6.3–4](https://www.ti.com/lit/ds/symlink/bq25710.pdf)
 

@@ -1,5 +1,7 @@
 # DT Boot Plan — Samsung Galaxy Book Go 5G (NP545XLA)
 
+> **Historical plan.** The task lists and proposed mappings below describe early bring-up. The project now has a verified Debian USB desktop and later board-specific fixes; use the [current status](../README.md) and [build guides](README.md) for the implemented path.
+
 ## Strategy Overview
 
 Boot the NP545XLA with a custom device tree via GRUB's `devicetree` command on a modified Ubuntu 26.04 ISO. The approach: start minimal (get a shell), then iterate.
@@ -405,3 +407,4 @@ thehonker/NP545XLA/
 ├── overview.md                            # (existing)
 ├── acpi-analysis.md                       # (existing)
 └── dt-boot-plan.md                        # This file
+```

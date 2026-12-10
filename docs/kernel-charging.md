@@ -369,3 +369,92 @@ RTC 闹钟占用场景首次在进入维护回调前发生提前唤醒，漏掉�
 回归、12 项模块加载测试和 9 项 Wi-Fi 钩子测试。ARM64 QEMU 分别加载了三个
 GRUB 入口所引用镜像的配套充电模块。候选还覆盖在一次睡眠内从 GPIO 等待切入
 RTC 维护、拔线后回到 GPIO、再次插线并恢复维护的场景。
+
+## 双口、睡眠维护、充电灯与 UPower 整合晋升 Latest（2026-12-10）
+
+自 M8 之后（提交 `ffa7e0e` 至 `d3bc28a`），双 USB-C 仲裁、OEM 电池保护与桌面电源接口、
+`pmc8180c_lpg` RGB 充电灯及 `s2idle` 主动拔插唤醒已合并为统一入口
+`np545.latestcharge=1`，并于 2026-12-10 完成离线/实机验收并正式晋升为默认
+**Debian 13 - Latest (Samsung)**（`--id latest-charging`）。原蓝牙+摄像头单口
+Latest 完整保留为 **Previous Latest - before dual USB-C + sleep charging (Samsung)**
+（`--id latest-media`）供 GRUB 直接回退。
+
+### 核心能力与机制
+
+* **双 USB-C 与动态 PD 预算**：在板级 DTS 与 `latestcharge.dtb` 中将 SAR1 的 `I2C5`
+  引脚改回三星 PEP 原厂配置 `gpio121`/`gpio122`，释放 `GPIO119` 供第二口 IC19 中断使用。
+  控制器支持任意 `<= 15 V` 固定 PDO、5 V 或次优档自动升级、按 OEM EmuEC 功率表动态编程
+  BQ25710 `IIN_HOST`、备用口预协商及先断后通（break-before-make）双口切换，并通过标准
+  Type-C 接口发布 `port0`/`port1` 及其 partner 状态；电池侧补充健康度、电芯与厂商状态守卫
+  （`battery_guard`）。
+* **UPower 1.90.9 桌面集成与冷启动加载**：将 `charge_control_end_threshold` 扩展至
+  `50–100%`（关机由 `ExecStop save-limit` 持久化至 `/etc/np545-daily-power/charge-limit`），
+  提供真实可写（`0644`）的 `charge_control_start_threshold`（`1–95%`，写 `0` 自动为
+  `end - 5%`）和 `charge_behaviour`（`auto`/`inhibit-charge`），满足 Debian 13 UPower
+  1.90.9 的 `60-upower-battery.rules` 与 `EnableChargeThreshold` D-Bus 调用。
+  `np545-kernel-charge.service` 声明 `Before=upower.service np545-battery-sample.service`，
+  `sleep_maintenance_load.py` 在 `holders/` 为空且未加载 `np545_charger` 时可安全热替换
+  udev 预加载的旧版 `np545_battery`（build-id 摘要 `dbd467a6…`），加载失败时回退原模块。
+* **`pmc8180c_lpg` 充电指示灯共存与故障区分**：在 `/soc@0/spmi@c440000/pmic@5/led-controller`
+  新增独立兄弟节点（`qcom,pmc8180c-lpg`，由上游 `qcom-spmi-lpg` 绑定），驱动
+  `red:charging`（`np545-charger-charging`）、`green:charging`（`np545-charger-full`）与
+  `blue:status`（`np545-charger-idle`，默认常亮），与继续绑定 `pwm` 通道 4（`0xbc00`）的
+  `np545-sleep-backlight` 互不干扰。休眠期间通过 `led_blink_set_nosleep` 保持充电/满电/故障灯；
+  对拔线等输入链路丢失（`-ENOLINK`）抑制红灯误闪，同时在 `awake`/`irq`/`sleep` 路径输出
+  `link failure` 结构化 `dev_warn` 诊断日志。
+* **睡眠中主动拔插唤醒与拒绝重装**：`patches/linux-7.0-s2idle-active-input-wake.patch` 在
+  `struct s2idle_maintenance_ops` 增加 `watch_active`/`unwatch_active` 回调，使主动充电期间的
+  PD/拔线中断可立即唤醒维护回调而无需等待下一轮 30 秒 RTC 周期；离线插线被拒后最多允许
+  `S2IDLE_INPUT_REARMS`（4 次）重装监听。
+
+### 晋升产物摘要（2026-12-10）
+
+| 产物 | SHA-256 |
+| --- | --- |
+| 内核 `Image` | `1e11af108e4c40edf1f485200995917da83dfbdc8954ca0bddd6159732f260ab` |
+| 运行时 `/sys/kernel/notes` | `31aae884c26e40658d5658a2c4024716f6f146880e13b49cc66cf4bc94f4997b` |
+| 设备树 `latestcharge.dtb` | `ef8ec2c1938ac97a87823197782ef20dab4138f90f3de0006f29222c5fa90943` |
+| `np545_charger.ko`（文件 / build-id note） | `97768e18922a0575eb26f03098a5d0fad93afca2b2b40cd089dc38797f580d02` / `83cfb344b81d363369670117488d22001b4337a5fd1af2c509ba55eea8b6b569` |
+| `np545_battery.ko`（文件 / build-id note） | `afb3adf206dfcf930487a7048e2469ad4ae3f406b799aadc7d3eedbde53bd501` / `d02fbaff6b29e2b4a665f78dfe29f404c6d8b7fdae99508605813cb667fb964a` |
+| `rtc-pm8xxx.ko`（文件 / build-id note） | `58790344c41a9ee897a3862ebbf5732f3ee243bad3ece1c71daa3be1ac7c3970` / `46dc3a965394f8962373e014fa8a96881fa99082bbf8cc95e7758d449aa1e084` |
+| 候选 `trial.EFI` | `b63347a6169cff04bae17b256aced29ac9dfe02b7872fbb1c67326c092366690` |
+| 晋升后默认 `latest.EFI` | `7b8070281170141bf82e69f74d7667f3b0f76c82c3ccbf2e279a59ab90f82615` |
+| 原基础 EFI 备份 | `cda008cc17c8d7c0c48019a14a4830a1c122eac645cf174841e40a719086f148` |
+
+### 离线与实机验收结果（2026-12-10）
+
+* **离线回归**：宿主机核心测试通过 `NC_CORE_PASS checks=3862` 与 40,000 组策略对照，
+  加载器单测 20/20 通过；基于实机 `Image-1e11af10…` 的 12/12 套 ARM64 QEMU 充电与睡眠套件
+  全部通过（含协调器 scenarios 0–15，其中 `scenario 14 cycles=1`、`scenario 15 cycles=2`），
+  UEFI GRUB `--promoted` 菜单 QEMU 验证通过（默认进入 `Debian-latest-charging`，`np545_media_once=1`
+  回退进入 `Debian-latest-media`）。
+* **实机候选启动与双口快充**（启动 ID `78ab3e2e-6251-40c9-89aa-9f23056bbef3`）：
+  `np545-kernel-charge` 首次冷启动即 `active` 且先于 `upower.service` 就绪；6 个模块 build-id
+  全部一致，`dual_port=Y`，`i2c5-active-state` 为 `gpio121 gpio122`。充电器接在第二口 `ic19`
+  （`port1-partner`，15 V / 2 A PD，输入实测 `14.592 V / 1.900 A`），自动切至 `charging-normal`
+  （`target_mA=3776`、`error=0`、`stop_error=0`）。20 秒采样 `5/5` 为正电流（`2.551 → 2.637 A`，
+  约 `19.7–20.4 W`，电量 `+15 mAh`）；整个验证窗口内电量从低电量 `2%`（`95 mAh` / `7.126 V`）
+  持续充至 `42%`（`2233 mAh` / `8.055 V`）。
+* **LPG 充电灯与 SPMI `0-05` 寄存器**：`pwm` 保持绑定 `np545-sleep-backlight`，`led-controller`
+  绑定 `qcom-spmi-lpg`。通过 `os.pread` 抽读 `/sys/kernel/debug/regmap/0-05/registers` 核验：
+  `charging-normal` 下 `red:charging=255`、`0xd046=80`；写入 `charge_behaviour=inhibit-charge`
+  进入 `inhibit-wait`（`target_mA=0`）后 `green:charging=255`、`0xd046=40`；恢复 `auto` 回到
+  `red:charging=255`、`0xd046=80`；全程背光通道 `0xbc00` 寄存器无任何变化。
+* **UPower 1.90.9 与自定义阈值**：`charge_control_start_threshold` 与 `charge_control_end_threshold`
+  权限均为 `0644`，`ChargeThresholdSupported=true`。`EnableChargeThreshold(true)` 生效为 `75/80`，
+  `EnableChargeThreshold(false)` 恢复为 `95/100`；自定义写入 `60/80` 并写回 `end=100, start=0`
+  恢复 `95/100`，`upower` 日志零报错。
+* **有界 `s2idle` 维护与休眠拔插**：`probe.py` 完成 `preflight`、`platform` 与真实单周期 `rtc`
+  （耗时 `32.74 s`，`rtc_irq_delta=1`，挂起成功计数 `1 → 2`、`fail=0`，背光占空比 `256 → 0 → 256`，
+  录得 `sleep maintenance 1: charging-normal input=15000 mV target=3776 mA actual=2829 mA temp=280 error=0 stop=0 voltage=8760 mV`）。
+  USB 根盘 `usb 2-1`（JMicron `152d:0580`，`busnum=2, devnum=2`）完整保持未复位；仅
+  `np545.camera=1` 启用的内置摄像头 `usb 1-2`（Chicony `04f2:b72f`）在唤醒时执行正常的 UVC
+  `reset-resume`。随后在 `10:41:19 UTC` 实机休眠中物理拔插 USB-C：触发主动唤醒并记录
+  `sleep link failure: detach-current pd=0x19ff4215 expected_mV=15000 observed_mV=0 ac=-1 switches=-1 battery_mA=2753`，
+  未出现红灯误闪，插回后自动切回 `ic19` 正常快充。
+* **正式晋升与普通冷重启**（启动 ID `9aa755e8-55f2-4f2c-bb0e-0babaaadc534`）：执行
+  `install-latest-charging-boot.py promote` 写入 `latest.EFI`（`7b807028…`），只读核验所有
+  `/boot/np545-*.env` 一次性标记均为 `0` 后执行普通 `systemctl reboot`。机器默认直接进入
+  **Latest (Samsung)**（`Image-1e11af10…`、`np545.latestcharge=1`），`np545-kernel-charge` 与
+  `upower` 均自动 `active`，`ic19` 正常快充至 `54%`（`2871 mAh` / `8.203 V` / `2.648 A`），
+  整次启动内核日志零 `link failure`、`fault-latched` 或 `EXT4-fs error`。

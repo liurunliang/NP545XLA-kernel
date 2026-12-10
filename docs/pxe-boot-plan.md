@@ -1,5 +1,7 @@
 # PXE Boot Plan — Samsung Galaxy Book Go 5G (NP545XLA)
 
+> **Historical development path.** This page documents the PXE and USB-to-HTTP work. The current accepted desktop uses the [persistent Debian USB](usb-debian.md); see the [project README](../README.md) for hardware status and the staged build process. Network-boot artifacts are separate from that Debian image.
+
 The Samsung laptop has no built-in Ethernet, but its UEFI will load a PXE option ROM from a USB Ethernet adapter. This means we can boot over the network from a dev machine — no more dd'ing ISOs to USB sticks for every kernel or DTB change.
 
 We use [tsbootkit](https://github.com/thehonker/tsbootkit) — our own TypeScript PXE/TFTP toolkit with built-in DHCP, BOOTP, TFTP, and HTTP fallback. Cross-platform (macOS, Linux, Docker), no Python or dnsmasq required.

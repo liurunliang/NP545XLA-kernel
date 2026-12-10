@@ -1,103 +1,118 @@
 # NP545XLA Kernel
 
-> **Hardware status, 2026-11-05.** The diagnostic USB boots Linux 7.0 on the NP545XLA-KA1TT using the Samsung device tree. Wired SSH over an RTL8153 adapter works. The internal screen goes dark with the EFI framebuffer alone. Loading the native display driver restored a legible 1920x1080 diagnostic console. The Ubuntu live image is still in development. [Build instructions and hardware results](docs/usb-linux-diag.md)
+Linux bring-up for the Samsung Galaxy Book Go 5G (NP545XLA, Snapdragon 8cx Gen 2 / SC8180XP). This repository contains the board device tree, Linux 7.0 patches, USB boot builders, Debian integration, and hardware investigation records.
 
-Custom Linux kernel + boot ISO for the Samsung Galaxy Book Go 5G (SC8180XP).
+**Status as of 2026-12-10:** the NP545XLA-KA1TT runs a persistent Debian 13 USB desktop with accelerated Xfce X11 and Wayland sessions, the built-in keyboard and touchpad, Wi-Fi, Bluetooth, and the built-in 720p UVC camera. The promoted default **Debian 13 - Latest (Samsung)** (`--id latest-charging`, `np545.latestcharge=1`) combines that desktop with lid-edge `s2idle` and backlight control, the dual-port kernel charging controller (`np545_charger` / `np545_battery` across IC10 and IC19 with automatic PDO selection and OEM JEITA/aging protections), bounded `s2idle` RTC + attributed GPIO wake sleep charging with SC8180X USB power-domain retention, UPower 1.90.9 writable charge thresholds, and `pmc8180c_lpg` RGB charging LEDs. This remains a board bring-up project with a staged build process.
 
-The persistent USB image adds a 12 GiB Debian 13 root filesystem and keeps the RAM diagnostics in the boot menu. [Build and use the Debian USB](docs/usb-debian.md)
+## Hardware status
 
-The stock Ubuntu kernel doesn't include sc8180x-specific drivers (GCC, interconnect, SMMU power domains) — they're either missing entirely or loaded as modules that can't probe because their dependencies form a circular chain. This kernel builds everything critical as built-in (`=y`) so the hardware actually initializes.
+These results describe the tested laptop and recorded configurations. They do not establish support for every NP545XLA variant or every peripheral combination. See the linked records for test windows, firmware, and rollback procedures.
 
-## Quick Start
+| Subsystem | Verified result | Scope and remaining work |
+| --- | --- | --- |
+| Boot and root filesystem | Linux 7.0; Debian 13 on a persistent 12 GiB USB ext4 partition; cold-boot persistence and SSH verified. | The recorded image targets a 15,376,318,464-byte SanDisk. Internal UFS is disabled in Debian entries. [USB guide](docs/usb-debian.md) |
+| Internal display and GPU | Native 1920x1080 eDP; Mesa Freedreno FD680 acceleration in Xfce X11 and Wayland, with pixel and presentation checks. | Uses A680 GBIF/GMEM fixes and unified DRM. The recorded continuous GPU workload was 100 seconds. [Graphics](docs/debian-graphics.md) |
+| Built-in keyboard and touchpad | Physical typing, pointer movement, and clicks verified. | Requires the corrected GPIO125/GPIO104 mappings, keyboard module, and input classification rule. [Daily desktop](docs/usb-daily.md) |
+| Wi-Fi | QCA6390 PCIe enumeration, 5 GHz association, automatic reconnection across `s2idle` via `np545xla-usb-retention-wifi-sleep 1.0-5`, and wireless HTTPS verified. | Requires the PCIe0 single-lane PHY fix and firmware. [Wi-Fi](docs/debian-wifi.md) · [Sleep charging](docs/kernel-sleep-charging.md) |
+| USB Ethernet | RTL8153 networking and SSH verified. | Used for bring-up and recovery. [Diagnostics](docs/usb-linux-diag.md) |
+| Lid and backlight | Repeated lid-close `s2idle` and lid-open wake (`GPIO50` alternating PDC edges); immediate lid-driven backlight blanking and PWM ch4 (`0xbc00`) restoration verified. | Board-specific edge and PWM handling (`np545-sleep-backlight`); this does not establish a standard desktop brightness-control interface. [Lid and backlight](docs/usb-daily.md#合盖开关和睡眠) |
+| Battery and UPower | Kernel `np545_battery` read-only SBS gauge reporting, health/cell/MFR guard telemetry, and writable `charge_control_start_threshold` (`1–95%` / `0` auto) + `charge_control_end_threshold` (`50–100%`, persisted across reboot) + `charge_behaviour` verified with Debian 13 UPower 1.90.9 `EnableChargeThreshold`. | Cold-boot service ordering (`Before=upower.service`) and stock module replacement verified in Latest. [Kernel charging](docs/kernel-charging.md) · [Battery](docs/debian-battery.md) |
+| USB-C charging and sleep maintenance | Dual USB-C kernel charging (`np545_charger` on IC10/GPIO101 and IC19/GPIO119, with SAR1 `I2C5` moved to `GPIO121/122`), dynamic Fixed PDO `<= 15 V` + automatic 5 V/suboptimal PDO upgrade, OEM JEITA/aging profiles, Type-C `port0`/`port1` reporting, bounded `s2idle` RTC (`rtc-pm8xxx`) + attributed offline/active GPIO wake maintenance, and SC8180X USB root retention verified and promoted to Latest on 2026-12-10. | Tested with 12 V / 15 V PD chargers across IC10 and IC19, including overnight full-stop and in-suspend unplug/replug recovery. Non-12 V/15 V and arbitrary third-party dock combinations remain outside the recorded matrix. [Kernel charging](docs/kernel-charging.md) · [Sleep charging](docs/kernel-sleep-charging.md) |
+| Charging LEDs | `pmc8180c_lpg` RGB charging indicators (`red:charging`, `green:charging`, `blue:status`) bound via sibling `/soc@0/spmi@c440000/pmic@5/led-controller` (`qcom-spmi-lpg`) coexisting with `np545-sleep-backlight` (`0xbc00` untouched); `-ENOLINK` unplug suppresses false red blink and logs `link failure`. | Verified via sysfs triggers and PMIC `0-05` TRILED `0xd046` register transitions (`80`/`40`). [Kernel charging](docs/kernel-charging.md) |
+| Bluetooth | Cold-boot initialization, concurrent discovery with Wi-Fi and camera, and `s2idle` wake scoping (`GPIO46` system wakeup disabled while keeping runtime RX wake) verified; included in Latest. | Requires `GPIO170` APSS eGPIO ownership and the target machine's Bluetooth address. Pairing, audio, and Bluetooth-initiated system wake are not validated. [Latest media](docs/debian-latest-media.md) · [Bluetooth](docs/debian-bluetooth.md) |
+| Camera | Built-in USB UVC camera (`GPIO166`, Chicony `04f2:b72f`) captured and decoded 1280x720 MJPEG at ~30 fps across repeated runs and after `s2idle` resume; included in Latest. | Performs standard USB `reset-resume` on `usb 1-2` across `s2idle`; initial frame-sequence gap and FFmpeg MJPEG parsing limits remain documented. [Latest media](docs/debian-latest-media.md) · [Camera](docs/debian-camera.md) |
+| Internal UFS | Six logical units enumerated in RAM diagnostics without mounting block devices. | Debian entries disable UFS; installation to internal storage is not validated. [Diagnostics](docs/usb-linux-diag.md) |
+| Audio, WWAN, external display, debug UART | No successful end-to-end acceptance is recorded in the current bring-up. | Hardware descriptions and enabled device-tree nodes alone are not proof of working support. |
 
-```bash
-git clone https://github.com/potassium-os/NP545XLA-kernel.git
+## Boot entries and known limits
+
+The following names apply to the upgraded test USB. A freshly built base Debian image has an earlier menu until the corresponding upgrades are installed. Debian entries share the USB root filesystem and accounts; selecting another entry changes its kernel, device tree, and enabled services.
+
+| Entry | Purpose |
+| --- | --- |
+| **Latest (Samsung)** (`--id latest-charging`) | Current default (promoted 2026-12-10, `Image-1e11af10…`, `np545.latestcharge=1`): accelerated Adreno desktop, Wi-Fi, Bluetooth, camera, lid-edge + backlight, dual USB-C kernel charging (IC10/IC19), `s2idle` RTC + offline/active GPIO wake charging maintenance with USB retention, UPower writable thresholds, and `pmc8180c_lpg` RGB charging LEDs. |
+| **Previous Latest - before dual USB-C + sleep charging (Samsung)** (`--id latest-media`) | Preserved byte-identical rollback (`Image-163b71d2…`): Adreno desktop with Bluetooth, camera, and single-port charging. |
+| **Previous Latest - before Bluetooth + camera (Samsung)** | Earlier Latest rollback retained from the 2026-11-09 media integration. |
+| **Adreno unified DRM trial (Samsung)** / **daily desktop (Samsung)** | Earlier accelerated and software-rendered desktop fallbacks. |
+| **Standalone feature trials** (`dual-input-wake`, `dual-port-charging`, `sleep-input-attach`, `sleep-usb-retention`, `QCA6390 Bluetooth test`, `Camera 720p test`) | Isolated one-shot comparison entries preserved for regression testing. |
+| **Samsung DT + native display** | RAM diagnostics and wired SSH recovery. |
+
+Bluetooth and the built-in camera were integrated into Latest on 2026-11-09 ([Latest media](docs/debian-latest-media.md)). On 2026-12-10, dual USB-C kernel charging, automatic 5 V / suboptimal PDO upgrade, `s2idle` RTC + active/offline GPIO wake charging maintenance, USB root retention, UPower 1.90.9 writable start/end thresholds, and `pmc8180c_lpg` RGB charging LEDs were verified on hardware and promoted to **Latest (Samsung)** ([Kernel charging](docs/kernel-charging.md#双口睡眠维护充电灯与-upower-整合晋升-latest2026-12-10)). Earlier fallback entries and ESP EFI backups remain preserved.
+
+Remaining limits: audio, WWAN, external display, internal UFS OS installation, and Bluetooth pairing/audio remain unvalidated; the built-in Chicony UVC camera (`usb 1-2`) performs a normal USB `reset-resume` across `s2idle` while the USB 3.x root drive (`usb 2-1`) stays retained.
+
+## Getting started
+
+Use this fork for the Debian USB bring-up:
+
+```sh
+git clone --branch dev https://github.com/liurunliang/NP545XLA-kernel.git
 cd NP545XLA-kernel
+```
 
-# Shallow clone the kernel source (v7.0)
+Feature work may be ahead of `dev` on a topic branch (e.g. `dev-clean`). Use a revision containing the scripts and patches required by the selected guide; the 2026-12-10 unified Latest promotion builds on `d3bc28a`.
+
+The verified build path uses an ARM64 Debian Linux environment, including an ARM64 Linux VM on Apple Silicon. Keep the kernel source, object directory, and matching artifacts from the diagnostic build: later module and Image builders check that exact Linux 7.0.0 baseline. Follow the staged guides below.
+
+| Stage | Guide and result |
+| --- | --- |
+| 1. RAM diagnostics | [Build and verify the diagnostic USB](docs/usb-linux-diag.md), including native display modules, the build manifest, and an SSH public key. |
+| 2. Persistent Debian | [Build and verify the Debian USB](docs/usb-debian.md) using those artifacts and the same public key. |
+| 3. Desktop and input | [Daily device tree, keyboard, touchpad, and desktop provisioning](docs/usb-daily.md), plus the [Wi-Fi modules, firmware, and PHY fix](docs/debian-wifi.md). |
+| 4. Graphics and lid | [Adreno firmware](docs/debian-gpu-firmware.md), [accelerated graphics](docs/debian-graphics.md), and the [lid-edge kernel and backlight integration](docs/usb-daily.md). |
+| 5. Camera, battery, and early charging menus | Add the [camera menu](docs/debian-camera.md), then [battery reporting](docs/debian-battery.md), [charging diagnostics](docs/charge-diagnostics.md), [keepalive](docs/bq25710-keepalive.md), and [GPIO101 recovery](docs/usb-c-hotplug.md). |
+| 6. Bluetooth trial | Follow the [Bluetooth guide](docs/debian-bluetooth.md) and its final GPIO170/address build steps. Obtain the Bluetooth address from the target machine's own Windows or firmware record. |
+| 7. Unified Bluetooth + camera Latest | Combine Bluetooth and camera into Latest with `GPIO46` wakeup scoping: [Latest media guide](docs/debian-latest-media.md). |
+| 8. Dual USB-C kernel charging, sleep maintenance, LEDs, and Latest promotion | Migrate to `np545_charger`, `s2idle` RTC + GPIO wake maintenance, USB retention, `pmc8180c_lpg` RGB LEDs, and UPower writable thresholds, then build/install/promote with `src/build-latest-charging-boot.py` and `src/install-latest-charging-boot.py`: [Kernel charging](docs/kernel-charging.md) · [Sleep charging](docs/kernel-sleep-charging.md) · [Test guide](docs/kernel-charging-test.md). |
+
+These are incremental upgrades of verified media, not a single fresh-image command. Some builders require an earlier menu, manifest, or exact artifact hash. In particular, the Bluetooth enable packager expects the recorded base EFI and DTB. Files under `output/` are ignored by Git, so cloning the repository does not provide those artifacts or the raw test logs. Do not substitute unrelated kernels or remove integrity checks to skip a missing build stage. See the [documentation index](docs/README.md) for the complete set of records.
+
+## Legacy kernel / ISO workflow
+
+The original Docker workflow remains available for basic kernel, DTB, module, ISO, and network-boot builds. **`src/build.sh all` does not assemble the verified Debian desktop or apply the later feature-specific integration.** The Ubuntu live-image path has not replaced the validated Debian USB path.
+
+```sh
+# Run from this repository after cloning it.
 git clone --depth 1 --branch v7.0 https://github.com/torvalds/linux.git linux
-
-# Build everything: kernel + DTBs + modules
 docker build --platform linux/arm64 -t np545xla-kernel-build .
-docker run --platform linux/arm64 --rm --privileged -v "$PWD":/work -v /dev:/dev np545xla-kernel-build /work/src/build.sh all
+docker run --platform linux/arm64 --rm --privileged \
+  -v "$PWD":/work -v /dev:/dev np545xla-kernel-build /work/src/build.sh all
 ```
 
-## Build Targets
+| Target | Result |
+| --- | --- |
+| `kernel` | `Image.gz` copied to `output/vmlinuz-np545xla`. |
+| `dtbs` | Device trees in `output/dtbs/`, including the base Samsung board DTB. |
+| `modules` | Loadable modules in `output/modules/`. |
+| `debs` | Kernel Debian packages in `output/linux-*.deb` via `bindeb-pkg`; this target exists independently of apt publishing. |
+| `iso` | `build/np545xla-boot.iso`; consumes existing artifacts and can extract an initrd from the Ubuntu ARM64 ISO. |
+| `pxe` | `pxe/tftp/BOOTAA64.EFI`. |
+| `usb` | `pxe/usb-http-stick.iso`, the USB-to-HTTP bootstrap, not the persistent Debian image. |
+| `all` | Kernel, DTBs, modules, ISO, PXE, and USB-to-HTTP bootstrap; does not invoke `debs`. |
+| `clean` | Runs `make clean` and removes contents of `output/` and `build/`, including saved local artifacts there. |
 
-| Target | What it builds |
-|--------|---------------|
-| `kernel` | `Image.gz` → `output/vmlinuz-np545xla` |
-| `dtbs` | Device tree blobs → `output/dtbs/` |
-| `modules` | Loadable modules → `output/modules/` |
-| `debs` | Debian packages → `output/linux-*.deb` (DISABLED — no apt repo yet) |
-| `iso` | Boot ISO → `build/np545xla-boot.iso` |
-| `all` | Everything above (kernel + DTBs + modules + ISO) |
-| `clean` | Clean build artifacts |
+The ISO builder needs loop-device access (`--privileged` and `-v /dev:/dev`). Its optional Ubuntu ISO argument can be passed directly to `/work/src/build-iso.sh` inside the same container.
 
-## Build the Boot ISO
+## Configuration and repository layout
 
-Requires `-v /dev:/dev` for loop device access inside the container:
-
-```bash
-docker run --platform linux/arm64 --rm --privileged -v "$PWD":/work -v /dev:/dev np545xla-kernel-build /work/src/build.sh iso
-```
-
-With Ubuntu initrd fallback:
-
-```bash
-docker run --platform linux/arm64 --rm --privileged -v "$PWD":/work -v /dev:/dev np545xla-kernel-build /work/src/build-iso.sh /work/src/ubuntu-26.04-desktop-arm64.iso
-```
-
-## Configuration
-
-`configs/np545xla_defconfig` — everything critical for SC8180X boot is built-in:
-
-- **Clocks:** `gcc-sc8180x`, `gpucc-sc8180x`, `dispcc-sc8180x`
-- **Interconnect:** `qnoc-sc8180x`
-- **Power domains:** `rpmhpd`, `rpmh-regulator`
-- **IOMMU:** `arm-smmu`, `arm-smmu-qcom`
-- **UFS:** `ufs-qcom`
-- **USB:** `dwc3-qcom`, `xhci-hcd`
-- **Serial:** `qcom_geni_serial`, `serial_msm`
-- **Pinctrl:** `pinctrl-sc8180x`
-- **PHY:** `phy-qcom-qmp-ufs`, `phy-qcom-qmp-usb`
-
-WiFi (ath11k) and remoteproc are modules — they need firmware after rootfs mounts.
-
-## Device Tree
-
-`dts/sc8180xp-samsung-np545xla.dts` — board DTS includes UART12 debug console, UFS, USB, PMIC regulators, GPIO keys.
-
-## GRUB Config
-
-`src/grub.cfg` — 13 boot entries: standard, serial variants (ttyMSM0/ttyS0/ttyAMA0), initrd debug shells (`break=top`, `break=premount`), nomodeset, IOMMU bypass, ACPI fallback.
+| Path | Role |
+| --- | --- |
+| `configs/diag-v7.0.config` | Configuration fragment for the diagnostic kernel used as the Debian USB baseline. |
+| `configs/np545xla_defconfig` | Configuration for the legacy `build.sh` path. |
+| `dts/sc8180xp-samsung-np545xla.dts` | Base board description; later builders correct input mappings, disable UFS for Debian, and add feature-specific nodes. It is not the final Latest device tree by itself. |
+| `dts/*.dtso` | Wi-Fi and Bluetooth overlays. |
+| `patches/` | Board and GPU fixes, plus explicitly scoped diagnostic patches. Feature builders select the patches they need. |
+| `src/` | Build/install scripts, boot configurations, device probes, Debian services, and board modules. |
+| `docs/` | Build guides, dated acceptance results, and historical research. |
+| `docs/dump/` | ACPI dumps, resource decoders, and Windows hardware collectors. |
+| `linux/`, `output/`, `build/`, `pxe/` | Local sources or generated artifacts, ignored by Git. |
 
 ## GitHub Actions
 
-Pushes to `main` build and upload artifacts (vmlinuz, DTBs, modules).
+[build.yml](.github/workflows/build.yml) runs the legacy `build.sh` workflow on non-documentation pushes to `main`, pull requests targeting `main`, and manual dispatch. It uploads the applicable kernel, DTB, module, ISO, PXE, and USB-to-HTTP artifacts. Pushes to `dev` or feature branches do not trigger that push rule, and this workflow does not validate the full Debian/Latest stack on hardware.
 
-An apt repository workflow is scaffolded in `.github/workflows/publish-apt.yml` (commented out until we have a booting kernel + GPG key). When enabled it publishes signed `.deb` packages to GitHub Pages.
-
-## Repository Layout
-
-```
-├── Dockerfile
-├── configs/np545xla_defconfig
-├── dts/
-│   ├── sc8180xp-samsung-np545xla.dts
-│   ├── Makefile
-│   └── QUESTIONS.md
-├── src/
-│   ├── build.sh
-│   ├── build-iso.sh
-│   └── grub.cfg
-├── .github/workflows/
-│   ├── build.yml
-│   └── publish-apt.yml       ← DISABLED
-├── linux/                    ← gitignored
-└── output/                   ← gitignored
-```
+[publish-apt.yml](.github/workflows/publish-apt.yml) is a commented-out scaffold. Apt repository publishing is not enabled; local Debian package builders and feature packages are separate from it.
 
 ## License
 
-GPL-2.0
+GPL-2.0. See [LICENSE](LICENSE).

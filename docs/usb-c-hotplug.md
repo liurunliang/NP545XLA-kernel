@@ -1,5 +1,7 @@
 # NP545XLA 的 USB-C 热插 12 V 测试项
 
+本页按时间保留早期用户态轮询、清中断和 GPIO101 事件驱动试验（2026-11-09 曾进入当时的默认 Latest）。截至 2026-12-10，默认 **Latest (Samsung)** 已迁移至内核驱动 `np545_charger`（支持双 USB-C、自动 PDO 升级、睡眠维护、UPower 可写阈值与充电灯），文末记录的早期 5 V 启动限制也已由内核动态 PDO 升级取代。[当前内核充电与 Latest 晋升](kernel-charging.md)
+
 Debian U 盘新增 **USB-C hotplug 12 V test (Samsung)**。使用已经验证的 IC10 充电口、一只 12 V / 3 A 充电器，集线器仅连接 U 盘和网络。带电开机后先读取原适配器的固定供电档位、BQ 的适配器输入状态和端口的受电开关。只有在本次启动观察到真实脱离状态及电池放电后，才对重新插入的电源执行恢复。
 
 ## 本机依据和控制范围
@@ -151,3 +153,9 @@ U 盘的三星默认项为 **Debian 13 - Latest (Samsung)**，使用已验证的
 已有 GPIO101 菜单时，在 ARM64 构建机执行 `src/build-keepcharge-boot.sh --latest output/gpiocharge/boot output/latest/boot`，然后在目标 U 盘执行 `sudo bash install-daily-boot.sh --latest boot manifest.txt`。安装器将切换前的 EFI 保存为同一 U 盘上的 `EFI/BOOT/BOOTAA64.EFI.pre-latest`。要临时回退，可在 GRUB 选择 **Adreno unified DRM trial (Samsung)**。
 
 2026-11-06，在七个一次性标记均为零的情况下普通重启，三星从同一 USB 根分区进入最新版（启动 ID `9d4b67ae-53b8-407a-b1cc-e759196b44dc`）。LightDM 登录界面运行，Adreno 的 `separate_gpu_kms=N`。第 18.8 秒 GPIO101 服务开始等待拔线中断。UPower 的 `DisplayDevice` 显示 99%、正在充电；第 76.8 秒原口为 12 V / 3 A，电池实测 +393 mA。本次使用原充电器带电启动。充电服务仍按原实现核验启动时的 12 V 合约。
+
+### 满电且以 5 V 启动的限制（2026-11-09）
+
+后续蓝牙冷启动验收沿用同一 GPIO101 服务。原口已接电，但固件保持 5 V / 3 A，`boot_profile()` 因未等到 12 V 超时退出。电池 SBS 已含 Full 标志，请求电流和 BQ 目标电流均为 0，最终 sysfs 也报告 Full。满电停止充电符合读数，但没有证据证明满电一定导致固件选择 5 V。
+
+确认原适配器仍公布同一 12 V / 3 A 档位、输入通路有效后，通过已有 `Sink.select()` 选择该 PDO，再重启原服务，恢复了 GPIO101 的 `ready-for-detach` 和 `idle-wait`。前后充电目标保持 0，没有强制续充。本次恢复需要额外操作，当前启动策略仍未自动覆盖“满电且 5 V”的组合，也不能将原充电器/原端口的结果推广到其他组合。[完整观察与恢复记录](debian-bluetooth-reverse.md)

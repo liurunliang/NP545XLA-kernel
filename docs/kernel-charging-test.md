@@ -1,5 +1,75 @@
 # NP545XLA 内核充电测试手顺
 
+## 默认 Latest 综合入口（2026-12-10）
+
+2026-12-10 起，默认 **Debian 13 - Latest (Samsung)**（`--id latest-charging`，启动标记
+`np545.latestcharge=1`）已整合双 USB-C 充电（IC10 + IC19）、`s2idle` RTC 与离线/主动
+GPIO 唤醒维护、USB 根盘保留、UPower 1.90.9 可写起止阈值与 `pmc8180c_lpg` RGB 充电灯。
+完整架构与实机晋升记录见 [内核充电与 Latest 晋升](kernel-charging.md#双口睡眠维护充电灯与-upower-整合晋升-latest2026-12-10)。
+
+### 构建、安装与晋升
+
+在 ARM64 Debian 构建环境执行（需具备 12 项通过的离线 QEMU 验收目录 `--validation`）：
+
+```sh
+python3 src/build-latest-charging-boot.py \
+  --efi BASE_EFI \
+  --kernel KERNEL_DIR \
+  --maintenance-modules MODULES_DIR \
+  --validation VALIDATION_DIR \
+  --board-dtb DAILY_MEDIA_DTB \
+  --led-modules LED_MODULES_DIR \
+  --output BOOT_BUNDLE
+```
+
+在三星 Debian 上按候选 → 验收 → 晋升顺序执行（均不自动重启或挂起）：
+
+```sh
+sudo python3 BOOT_BUNDLE/install-latest-charging-boot.py check --bundle BOOT_BUNDLE
+sudo python3 BOOT_BUNDLE/install-latest-charging-boot.py install --bundle BOOT_BUNDLE
+sudo python3 BOOT_BUNDLE/install-latest-charging-boot.py arm --bundle BOOT_BUNDLE
+# 重启进入 np545.latestcharge=1 候选并完成实机验收后，在同一运行中的候选内晋升默认 Latest：
+sudo python3 BOOT_BUNDLE/install-latest-charging-boot.py promote --bundle BOOT_BUNDLE
+```
+
+若内核 `Image` 不变、仅刷新充电模块，可使用 `src/build-latest-charging-modules.py` 与
+`src/install-latest-charging-modules.py`（`check`/`install`/`rollback`，基于
+`RENAME_EXCHANGE` 原子替换且不修改 EFI 或 `Image`）。
+
+### 常用检查命令
+
+```sh
+# 1. 核对默认 Latest 入口、双口模式与模块加载状态
+grep -ow 'np545.latestcharge=1' /proc/cmdline
+cat /sys/module/np545_charger/parameters/dual_port
+cat /sys/devices/platform/np545-charger/active_port /sys/devices/platform/np545-charger/control_state
+systemctl is-active np545-kernel-charge upower
+
+# 2. 核对可写起止阈值（50-100% / 1-95% 或 0 自动）与 UPower D-Bus
+stat -c '%a %n' /sys/class/power_supply/np545-battery/charge_control_{start,end}_threshold
+busctl get-property org.freedesktop.UPower \
+  /org/freedesktop/UPower/devices/battery_np545_battery \
+  org.freedesktop.UPower.Device \
+  ChargeThresholdSupported ChargeThresholdEnabled ChargeStartThreshold ChargeEndThreshold
+
+# 3. 核对 LPG 充电灯与背光共存（pwm -> np545-sleep-backlight, led-controller -> qcom-spmi-lpg）
+for d in /sys/bus/platform/devices/c440000.spmi:pmic@5:{pwm,led-controller}; do
+  echo "$d -> $(basename "$(readlink "$d/driver")")"
+done
+for l in red:charging green:charging blue:status; do
+  echo "$l: b=$(cat /sys/class/leds/$l/brightness) trig=$(grep -o '\[[^]]*\]' /sys/class/leds/$l/trigger)"
+done
+
+# 4. 排查拔插/链路异常日志（-ENOLINK 不再误闪红灯，仅记录诊断警告）
+sudo journalctl -b -k --no-pager | grep -iE 'link failure|fault-latched'
+```
+
+* 使用 `probe.py`（`preflight`/`platform`/`rtc`）做单周期 `s2idle` 验证时，注意 `np545.camera=1`
+  启用的内置 Chicony UVC 摄像头（`usb 1-2`）在唤醒时会执行正常的 `reset high-speed USB device`，
+  可能触发 `probe.py` 的旧版全总线正则；应结合 `usb-resume.json` 核对根盘 `usb 2-1` 的
+  `busnum`/`devnum` 一致且无存储或 xHC 报错，并用 `probe.check_stage()` 核对维护周期。
+* 如需回退到整合前版本，在 GRUB 选择 **Debian 13 - Previous Latest - before dual USB-C + sleep charging (Samsung)**。
+
 ## 双 USB-C 独立测试项（2026-11-26）
 
 GRUB 的 `dual-port-charging` 使用 `np545.dualport=1` 和专用设备树。

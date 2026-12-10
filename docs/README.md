@@ -1,71 +1,64 @@
-# NP545XLA — Linux on Samsung Galaxy Book Go 5G
+# NP545XLA documentation
 
-Hardware research, ACPI analysis, and device tree for the Samsung Galaxy Book Go 5G (NP545XLA), powered by the Qualcomm Snapdragon 8cx Gen 2 (SC8180XP).
+Build guides, hardware acceptance records, and firmware research for Linux on the Samsung Galaxy Book Go 5G (NP545XLA / SC8180XP). The kernel, device trees, patches, and build tools are in this same repository.
 
-The build work (kernel, ISO) lives in [NP545XLA-kernel](https://github.com/potassium-os/NP545XLA-kernel). This repo is the hardware reference.
+For the hardware status as of **2026-12-10**, start with the [project README](../README.md). The upgraded USB defaults to **Debian 13 - Latest (Samsung)** (`--id latest-charging`, `np545.latestcharge=1`), combining the accelerated Debian desktop, Wi-Fi, Bluetooth, 720p camera, lid/backlight handling, dual USB-C kernel charging (`np545_charger` / `np545_battery`), bounded `s2idle` RTC + GPIO wake sleep charging with USB retention, UPower 1.90.9 writable charge thresholds, and `pmc8180c_lpg` RGB charging LEDs. Previous Latest entries remain preserved in GRUB for rollback.
 
-## The Problem
+## Build and use
 
-SC8180XP is the only 8cx generation without mainline kernel support. It was explicitly excluded from the Qualcomm/Lenovo/Arm/Linaro aarch64-laptops collaboration that brought up the other 8cx chips. No device tree existed for this laptop. ACPI-only boot gives you basic framebuffer and USB — nothing else.
+Follow the stages described in the [project build overview](../README.md#getting-started). Later builders depend on matching artifacts and menus from earlier stages; a clone does not include the ignored `output/` directory.
 
-## What We Found
+| Guide | Contents |
+| --- | --- |
+| [RAM diagnostic USB](usb-linux-diag.md) | Linux 7.0 baseline, native display, RTL8153 SSH, image verification, and recovery. |
+| [Persistent Debian USB](usb-debian.md) | Debian 13 USB root filesystem, identity persistence, QEMU checks, and the base image. |
+| [Daily desktop and lid](usb-daily.md) | Keyboard and touchpad mappings, desktop provisioning, Adreno integration, lid-edge fixes, and backlight blanking. |
+| [Wi-Fi](debian-wifi.md) | QCA6390 firmware, PCIe0 single-lane PHY fix, and cold-boot observations. Association and browser acceptance are also recorded in the daily-desktop guide. |
+| [GPU firmware](debian-gpu-firmware.md) | SQE, GMU, and signed ZAP firmware preparation. |
+| [X11, Wayland, and Adreno](debian-graphics.md) | Rendering and presentation checks, physical desktop acceptance, and fallback sessions. |
+| [Camera](debian-camera.md) | Separate GPIO166/UVC entry, repeated 720p capture, and known startup/decoder limits. |
+| [Battery](debian-battery.md) | Read-only power_supply module, discharge measurements, and timed s2idle energy measurement. |
+| [Charging diagnostics](charge-diagnostics.md) | S2MM005 and BQ25710 read-only observations before active charging recovery. |
+| [Charging keepalive](bq25710-keepalive.md) | Earlier isolated watchdog-refresh experiment and its acceptance results. |
+| [USB-C hotplug and early Latest](usb-c-hotplug.md) | Progression from polling to GPIO101 interrupts, physical replug tests, and earlier promotion to Latest. |
+| [Bluetooth](debian-bluetooth.md) | Separate QCA6390 entry, build requirements, and cold-boot/discovery acceptance. |
+| [Bluetooth investigation](debian-bluetooth-reverse.md) | UART and firmware comparisons, GPIO170 ownership diagnosis, final automatic fix, and full-battery 5 V observations. |
+| [Bluetooth and camera Latest](debian-latest-media.md) | 2026-11-09 integration of Bluetooth and UVC camera into Latest with `GPIO46` wakeup scoping and `Previous Latest` rollback. |
+| [Power-supply & firmware input](power-supply.md) | Userspace power-supply bridge and early charging-control milestones ([firmware input](firmware-input.md), [daily power](daily-power.md), [daily power testing](daily-power-testing.md), [rollback removal](power-rollback-removal.md)). |
+| [Sleep charging investigation](charge-sleep.md) | Early sleep-charging experiments ([passive charge](passive-charge.md), [charge maintenance](charge-maintenance.md), [charge startup PM](charge-startup.md), [daily suspend](daily-suspend.md)). |
+| [Kernel charging & Latest promotion](kernel-charging.md) | Kernel `np545_charger` controller, OEM JEITA/aging/battery-guard policy, dual USB-C IC10/IC19 arbitration, UPower 1.90.9 writable thresholds, sibling `pmc8180c_lpg` RGB LEDs, and 2026-12-10 promotion to Latest. |
+| [Kernel sleep charging](kernel-sleep-charging.md) | Bounded `s2idle` RTC (`rtc-pm8xxx`) maintenance, SC8180X USB retention, Wi-Fi sleep hook, overnight full-stop runs, and active-charging input wake. |
+| [Kernel charging test guide](kernel-charging-test.md) | Build/install/promote procedures, atomic module refresh, runtime checks, LED/UPower verification, and `s2idle` test playbooks. |
 
-- **Samsung UEFI only boots ISOs** — raw disk images with GPT ESP are invisible. Must be an El Torito ISO with an appended FAT ESP partition.
-- **Ubuntu generic kernel doesn't work** — missing `gcc-sc8180x`, `qnoc-sc8180x`, `rpmhpd`. Everything defers forever in a circular dependency chain.
-- **SMMU timeout (-110)** is the root blocker — clocks and power domains never come up without the sc8180x-specific drivers.
-- **Serial console is dead** — 3.5mm combo jack with 150KΩ resistor, hardware issue not yet resolved.
-- **`nomodeset + break=top` works** — framebuffer is functional, initramfs shell appears. Just no keyboard input yet.
+## Reading the acceptance records
 
-## Status
+The guides preserve dated experiments, including failures and earlier default boot entries. Statements inside those records describe that experiment, not necessarily the currently installed menu. Current instructions identify Latest separately from the older Adreno, lid, battery, and charging tests.
 
-| Subsystem | Status |
-|-----------|--------|
-| Custom kernel | 🔧 Building (NP545XLA-kernel repo) |
-| Boot ISO | 🔧 Building (NP545XLA-kernel repo) |
-| Framebuffer | ✅ Works with nomodeset |
-| Initramfs shell | ✅ Works |
-| USB keyboard | 🔧 Expected to work with custom kernel |
-| UFS storage | 🔧 Expected to work with custom kernel |
-| Serial console | ❌ Hardware issue |
-| Display | ❌ Not started |
-| Keyboard | ❌ Not started |
-| Touchpad | ❌ Not started |
-| WiFi | ❌ Not started |
+Hardware claims are limited to the documented checks. For example, Bluetooth discovery does not establish pairing or audio support; s2idle wake does not establish low idle power; UFS enumeration does not validate internal-disk installation. QEMU tests cover boot packaging and recovery behavior, not Samsung peripherals.
 
-## Repository Layout
+Paths such as `output/bluetooth/enable/` identify local evidence retained during bring-up. They are not files shipped by a Git clone. The dated summaries, scripts, and patches are tracked here.
 
-```
-├── README.md              ← you are here
-├── docs/
-│   ├── overview.md        ← hardware details, serial console, known quirks
-│   ├── acpi-analysis.md   ← decoded ACPI: I2C devices, GPIOs, memory ranges
-│   ├── dt-boot-plan.md    ← full DT boot strategy and phase plan
-│   └── IMG_0172.jpg       ← photo of initramfs boot log (for OCR)
-├── dump/
-│   ├── NP545XLA-hw-dump/  ← raw ACPI table dumps and disassembly
-│   ├── decode-crs.py      ← CRS resource decoder
-│   └── ...                ← PowerShell dump scripts (run on Windows)
-```
+## Hardware research and historical plans
 
-## Hardware
+These documents retain the original investigation and planning context. Their old status lists and proposed mappings should not be used as the current hardware support matrix.
 
-| Component | Detail |
-|-----------|--------|
-| SoC | Qualcomm Snapdragon 8cx Gen 2 (SC8180XP) |
-| CPU | 4× Cortex-A76 + 4× Cortex-A55 |
-| RAM | 8GB LPDDR4 |
-| Storage | 128GB UFS 2.1 |
-| Display | BOE07D3 13.3" 1920×1080 IPS |
-| WiFi | Qualcomm FastConnect 6800 (ath11k) |
-| Debug UART | 3.5mm combo jack (1.8V, 150KΩ resistor on mic sleeve) |
+| Document | Scope |
+| --- | --- |
+| [Hardware overview](overview.md) | Original Ubuntu/ACPI boot investigation, debug UART, and firmware notes. |
+| [ACPI analysis](acpi-analysis.md) | Firmware resource descriptions and subsystem hypotheses. |
+| [Device-tree boot plan](dt-boot-plan.md) | Early bring-up strategy and task list. |
+| [PXE boot plan](pxe-boot-plan.md) | Original PXE and USB-to-HTTP development path. |
+| [ACPI-to-DTS map](dump/acpi-dts-map.md) | Resource-mapping reference; use later device-specific guides for verified corrections. |
+| [Open DTS questions](../dts/QUESTIONS.md) | Historical mapping questions. |
+| [Hardware dumps](dump/NP545XLA-hw-dump/) | ACPI tables, disassembly, and Windows device enumeration. |
 
-## Related
+## Related projects
 
-- [NP545XLA-kernel](https://github.com/potassium-os/NP545XLA-kernel) — custom kernel build (where the actual work happens)
-- [Kernel bugzilla #218512](https://bugzilla.kernel.org/show_bug.cgi?id=218512) — SC8180XP support tracking
-- [linux-surface Pro X](https://github.com/linux-surface/surface-pro-x) — same SoC, working DT
-- [aarch64-laptops](https://github.com/aarch64-laptops/build) — ARM laptop Linux project
+- [Original NP545XLA-kernel repository](https://github.com/potassium-os/NP545XLA-kernel)
+- [Surface Pro X Linux work](https://github.com/linux-surface/surface-pro-x)
+- [aarch64-laptops](https://github.com/aarch64-laptops/build)
+- [Kernel bugzilla #218512](https://bugzilla.kernel.org/show_bug.cgi?id=218512)
 
 ## License
 
-GPL-2.0
+GPL-2.0. See [LICENSE](../LICENSE).

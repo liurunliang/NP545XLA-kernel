@@ -1,10 +1,10 @@
 # 在持久化 Debian U 盘上试验内置设备
 
-2026-11-09 后续整合：蓝牙与摄像头现已同时启用于默认 Latest，合盖恢复和普通默认启动均已验收，旧 Latest 保留作回退。见[综合日用入口](debian-latest-media.md)。以下保留此前独立试验阶段的说明。
+2026-11-09 后续整合：蓝牙与摄像头已同时启用于默认 Latest（见[综合日用入口](debian-latest-media.md)）；截至 2026-12-10，已升级 SanDisk 的默认 **Debian 13 - Latest (Samsung)** 已进一步整合双 USB-C 内核充电、`s2idle` 睡眠维护、UPower 可写阈值与 `pmc8180c_lpg` 充电灯（见[内核充电与 Latest 晋升](kernel-charging.md)）。下文按日用、Adreno、合盖等阶段保留构建步骤和实测记录；各阶段的默认项描述以当时的菜单为准。
 
-启动菜单的前三项是诊断系统，第四项使用已验收的原 Debian 设备树。第五项 **Debian 13 - daily desktop (Samsung)** 使用单独的日用设备树，可手动选择以回退。当前 SanDisk 的默认项是 **Debian 13 - Adreno unified DRM trial (Samsung)**。这些 Debian 入口共用 USB 根文件系统和系统账户，均关闭内置 UFS。更新日用设备树后，菜单中的 **previous daily device tree** 可启动前一版日用配置。
+启动菜单的前三项是诊断系统，第四项使用已验收的原 Debian 设备树。第五项 **Debian 13 - daily desktop (Samsung)** 使用单独的日用设备树，可手动选择以回退；**Adreno unified DRM trial (Samsung)** 也保留为加速桌面回退项。这些 Debian 入口共用 USB 根文件系统和系统账户，均关闭内置 UFS。更新日用设备树后，菜单中的 **previous daily device tree** 可启动前一版日用配置。
 
-内置摄像头使用单独的 **Camera 720p test** 启动项。[安装和验证摄像头](debian-camera.md)。电池电量、充放电电流和合盖待机测量使用独立的 **Battery read-only test** 入口。[电池试验记录](debian-battery.md)
+早期的独立 **Camera 720p test**、**QCA6390 Bluetooth test** 与 **Battery read-only test** 菜单项仍保留作独立测量与对照入口。[摄像头验证](debian-camera.md) · [蓝牙验证](debian-bluetooth.md) · [电池试验记录](debian-battery.md)
 
 ## 生成设备树与菜单
 
