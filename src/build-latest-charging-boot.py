@@ -37,6 +37,8 @@ def main():
                    help='Previous np545-latest-charging-v1 boot bundle(s) allowed as upgrade sources')
     p.add_argument('--led-modules', type=Path,
                    help='Optional directory containing qcom-pbs.ko, led-class-multicolor.ko and leds-qcom-lpg.ko to enable pmc8180c_lpg charging LEDs in DTB')
+    p.add_argument('--enable-sdcard', action='store_true',
+                   help='Enable MicroSD reader (SDC2 / mmc@8804000) in the generated DTB via patch-sdcard-dtb.py')
     a = p.parse_args()
     src = Path(__file__).resolve().parent
     out = a.output.resolve()
@@ -96,6 +98,15 @@ def main():
                 subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'linux,default-trigger', trig], check=True)
             subprocess.run(['fdtput', '-t', 's', str(candidate_dt), node, 'default-state', state], check=True)
         lpg_leds = True
+    sdcard_enabled = False
+    if a.enable_sdcard:
+        patched_sd = out / 'latestcharge-sdcard.dtb'
+        subprocess.run(
+            ['python3', str(src / 'patch-sdcard-dtb.py'), str(candidate_dt), str(patched_sd)],
+            check=True,
+        )
+        patched_sd.replace(candidate_dt)
+        sdcard_enabled = True
     dt_hash = digest(candidate_dt)
     dt_path = f'/boot/latestcharge-{dt_hash}.dtb'
     (out / 'latestcharge-dt.sum').write_text(f'{dt_hash}  {dt_path}\n')
@@ -308,6 +319,7 @@ fi
         dt=BASE_DAILY_DT,
         trial_dt=dt_hash,
         lpg_leds=lpg_leds,
+        sdcard_enabled=sdcard_enabled,
         rtc_module=digest(out / 'rtc-pm8xxx.ko'),
         default_preserved_in_trial=True,
         previous_latest_preserved_in_promotion=True,

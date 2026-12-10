@@ -153,6 +153,7 @@
 
 		vdd-s6-supply = <&vph_pwr>;
 		vdd-l2-l3-supply = <&vreg_s6c_1p35>;
+		vdd-l4-l5-l6-supply = <&vreg_bob>;
 		vdd-bob-supply = <&vph_pwr>;
 
 		vreg_s6c_1p35: smps6 {
@@ -165,6 +166,16 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* SDC2 vqmmc (DSDT PEP0: PPP_RESOURCE_ID_LDO6_C, 2.95V / 1.80V) */
+		vreg_l6c_2p9: ldo6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l10c_3p3: ldo10 {
@@ -243,6 +254,16 @@
 			regulator-min-microvolt = <3072000>;
 			regulator-max-microvolt = <3072000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* SDC2 vmmc (DSDT PEP0: PPP_RESOURCE_ID_LDO17_E, 2.96V) */
+		vreg_l17e_2p96: ldo17 {
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 		};
 	};
 };
@@ -403,6 +424,89 @@
 	vdda-pll-supply = <&vreg_l3c_1p2>;
 
 	status = "okay";
+};
+
+/* ==================== MicroSD (SDC2) ==================== */
+
+/* Upstream sc8180x.dtsi does not define sdhc_2; define it directly under &soc.
+ * Resources verified from Samsung DSDT (QCOM2466 @ 0x08804000, _CCA=0,
+ * hc_irq GSI 236 = GIC_SPI 204, PEP0 LDO17_E 2.96V + LDO6_C 2.95V/1.80V,
+ * TLMMPORT 0x9b2000 D0=0x1fe4 / D3=0x0a00, GpioIO 96 + GpioInt 192 -> PDC 73)
+ * and IORT (apps_smmu SID 0x6a0). pwr_irq follows sibling SM8150 (GIC_SPI 222).
+ */
+&soc {
+	sdhc_2: mmc@8804000 {
+		compatible = "qcom,sc8180x-sdhci", "qcom,sdhci-msm-v5";
+		reg = <0 0x08804000 0 0x1000>;
+
+		interrupts = <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 222 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "hc_irq", "pwr_irq";
+
+		clocks = <&gcc GCC_SDCC2_AHB_CLK>,
+			 <&gcc GCC_SDCC2_APPS_CLK>,
+			 <&rpmhcc RPMH_CXO_CLK>;
+		clock-names = "iface", "core", "xo";
+		resets = <&gcc GCC_SDCC2_BCR>;
+
+		interconnects = <&aggre2_noc MASTER_SDCC_2 QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
+				 &config_noc SLAVE_SDCC_2 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "sdhc-ddr", "cpu-sdhc";
+
+		iommus = <&apps_smmu 0x6a0 0x0>;
+		qcom,dll-config = <0x0007642c>;
+		qcom,ddr-config = <0x80040868>;
+		power-domains = <&rpmhpd SC8180X_CX>;
+		operating-points-v2 = <&sdhc2_opp_table>;
+
+		vmmc-supply = <&vreg_l17e_2p96>;
+		vqmmc-supply = <&vreg_l6c_2p9>;
+
+		pinctrl-0 = <&sdc2_default_state>;
+		pinctrl-1 = <&sdc2_sleep_state>;
+		pinctrl-names = "default", "sleep";
+
+		cd-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+		bus-width = <4>;
+		no-sdio;
+		no-mmc;
+
+		status = "okay";
+
+		sdhc2_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-19200000 {
+				opp-hz = /bits/ 64 <19200000>;
+				required-opps = <&rpmhpd_opp_min_svs>;
+				opp-peak-kBps = <40000 10000>;
+				opp-avg-kBps = <20000 0>;
+			};
+
+			opp-50000000 {
+				opp-hz = /bits/ 64 <50000000>;
+				required-opps = <&rpmhpd_opp_low_svs>;
+				opp-peak-kBps = <100000 50000>;
+				opp-avg-kBps = <50000 0>;
+			};
+
+			opp-100000000 {
+				opp-hz = /bits/ 64 <100000000>;
+				required-opps = <&rpmhpd_opp_svs>;
+				opp-peak-kBps = <200000 100000>;
+				opp-avg-kBps = <100000 0>;
+			};
+
+			opp-202000000 {
+				opp-hz = /bits/ 64 <202000000>;
+				required-opps = <&rpmhpd_opp_svs_l1>;
+				opp-peak-kBps = <400000 200000>;
+				opp-avg-kBps = <200000 0>;
+			};
+		};
+	};
 };
 
 /* ==================== USB ==================== */
@@ -766,6 +870,61 @@
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-up;
+		};
+	};
+
+	/* MicroSD (SDC2) — DSDT PEP0 TLMMPORT 0x009B2000 D0=0x1FE4 / D3=0x0A00 */
+	sdc2_default_state: sdc2-default-state {
+		clk-pins {
+			pins = "sdc2_clk";
+			bias-disable;
+			drive-strength = <16>;
+		};
+
+		cmd-pins {
+			pins = "sdc2_cmd";
+			bias-pull-up;
+			drive-strength = <10>;
+		};
+
+		data-pins {
+			pins = "sdc2_data";
+			bias-pull-up;
+			drive-strength = <10>;
+		};
+
+		cd-pins {
+			pins = "gpio96";
+			function = "gpio";
+			bias-pull-up;
+			drive-strength = <2>;
+		};
+	};
+
+	sdc2_sleep_state: sdc2-sleep-state {
+		clk-pins {
+			pins = "sdc2_clk";
+			bias-disable;
+			drive-strength = <2>;
+		};
+
+		cmd-pins {
+			pins = "sdc2_cmd";
+			bias-pull-down;
+			drive-strength = <2>;
+		};
+
+		data-pins {
+			pins = "sdc2_data";
+			bias-pull-down;
+			drive-strength = <2>;
+		};
+
+		cd-pins {
+			pins = "gpio96";
+			function = "gpio";
+			bias-pull-up;
+			drive-strength = <2>;
 		};
 	};
 };

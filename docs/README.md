@@ -2,7 +2,7 @@
 
 Build guides, hardware acceptance records, and firmware research for Linux on the Samsung Galaxy Book Go 5G (NP545XLA / SC8180XP). The kernel, device trees, patches, and build tools are in this same repository.
 
-For the hardware status as of **2026-12-10**, start with the [project README](../README.md). The upgraded USB defaults to **Debian 13 - Latest (Samsung)** (`--id latest-charging`, `np545.latestcharge=1`), combining the accelerated Debian desktop, Wi-Fi, Bluetooth, 720p camera, lid/backlight handling, dual USB-C kernel charging (`np545_charger` / `np545_battery`), bounded `s2idle` RTC + GPIO wake sleep charging with USB retention, UPower 1.90.9 writable charge thresholds, and `pmc8180c_lpg` RGB charging LEDs. Previous Latest entries remain preserved in GRUB for rollback.
+For the hardware status as of **2026-12-10**, start with the [project README](../README.md). The upgraded USB defaults to **Debian 13 - Latest (Samsung)** (`--id latest-charging`, `np545.latestcharge=1 np545.sdcard=1`), combining the accelerated Debian desktop, Wi-Fi, Bluetooth, 720p camera, MicroSD reader (`SDC2` / `sdhci_msm`), lid/backlight handling, dual USB-C kernel charging (`np545_charger` / `np545_battery`), bounded `s2idle` RTC + GPIO wake sleep charging with USB retention, UPower 1.90.9 writable charge thresholds, and `pmc8180c_lpg` RGB charging LEDs. Previous Latest entries remain preserved in GRUB for rollback.
 
 ## Build and use
 
@@ -17,6 +17,7 @@ Follow the stages described in the [project build overview](../README.md#getting
 | [GPU firmware](debian-gpu-firmware.md) | SQE, GMU, and signed ZAP firmware preparation. |
 | [X11, Wayland, and Adreno](debian-graphics.md) | Rendering and presentation checks, physical desktop acceptance, and fallback sessions. |
 | [Camera](debian-camera.md) | Separate GPIO166/UVC entry, repeated 720p capture, and known startup/decoder limits. |
+| [MicroSD reader](debian-sdcard.md) | DSDT/IORT `SDC2` (`mmc@8804000`) analysis, `LDO17_E`/`LDO6_C` + `GPIO96` active-low DTB patching, UHS-I DDR50 R/W and `s2idle` acceptance, and 2026-12-10 promotion to Latest. |
 | [Battery](debian-battery.md) | Read-only power_supply module, discharge measurements, and timed s2idle energy measurement. |
 | [Charging diagnostics](charge-diagnostics.md) | S2MM005 and BQ25710 read-only observations before active charging recovery. |
 | [Charging keepalive](bq25710-keepalive.md) | Earlier isolated watchdog-refresh experiment and its acceptance results. |
