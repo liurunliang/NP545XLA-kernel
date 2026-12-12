@@ -1,0 +1,182 @@
+#!/bin/sh
+# PID 1 for NP545XLA entries with internal UFS (1d84000.ufshc) enabled.
+# /init remains the complete RAM diagnostic SSH rescue.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /newroot
+
+rescue() {
+    echo "DEBIAN UFS RESCUE: $*"
+    echo "<4>DEBIAN UFS RESCUE: $*" >/dev/kmsg
+    if grep -q ' /newroot ' /proc/mounts; then umount /newroot; fi
+    umount /sys
+    umount /proc
+    exec /init
+}
+
+# Verify Adreno firmware and optional msm.ko overlay (matches debian-init-adreno).
+fw=/var/lib/np545xla-adreno/firmware
+[ "$(cat /sys/module/firmware_class/parameters/path)" = "$fw" ] &&
+    (cd "$fw" && sha256sum -c SHA256SUMS) ||
+    rescue 'Adreno initramfs firmware path or checksum failed'
+echo 'DEBIAN UFS: verified Adreno initramfs firmware files'
+if [ -f /etc/np545-adreno-module.sha256 ]; then
+    (cd / && sha256sum -c /etc/np545-adreno-module.sha256) ||
+        rescue 'Adreno trial kernel module checksum failed'
+    echo 'DEBIAN UFS: verified GBIF and GMEM trial module'
+    echo '<6>DEBIAN UFS: verified GBIF and GMEM trial module' >/dev/kmsg
+fi
+
+# Parse explicit root selection parameters from /proc/cmdline.
+root_bus=usb
+expected=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        np545.root_bus=*) root_bus=${arg#np545.root_bus=} ;;
+        np545.root_uuid=*) expected=${arg#np545.root_uuid=} ;;
+    esac
+done
+[ -n "$expected" ] || read -r expected </etc/np545-root-uuid || rescue 'missing root UUID'
+case "$root_bus" in
+    usb|ufs) ;;
+    *) rescue "unsupported np545.root_bus=$root_bus" ;;
+esac
+
+if grep -qw 'diag.mode=dt' /proc/cmdline; then
+    modprobe phy_qcom_edp && modprobe panel_edp && modprobe msm separate_gpu_kms=0 ||
+        rescue 'native display modules failed to load'
+fi
+
+usb_parent() {
+    ancestor=$(readlink -f "$1") || return 1
+    while [ "$ancestor" != /sys ] && [ "$ancestor" != / ]; do
+        if [ -r "$ancestor/idVendor" ] && [ -r "$ancestor/idProduct" ] &&
+            grep -qx 'DEVTYPE=usb_device' "$ancestor/uevent"; then
+            return 0
+        fi
+        ancestor=${ancestor%/*}
+    done
+    return 1
+}
+
+# Return the decimal SCSI LUN (0..N) if $1 belongs to internal UFS 1d84000.ufshc.
+ufs_lun_of() {
+    path=$(readlink -f "$1") || return 1
+    case "$path" in
+        */1d84000.ufshc/*/block/*) ;;
+        *) return 1 ;;
+    esac
+    prefix=${path%%/block/*}
+    scsi_id=${prefix##*/}
+    case "$scsi_id" in
+        *:*:*:*) lun=${scsi_id##*:} ;;
+        *) return 1 ;;
+    esac
+    case "$lun" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$lun"
+    return 0
+}
+
+# Enforce kernel-level BLKROSET on every non-zero UFS LUN (whole disks and partitions)
+# before userspace starts. Fails closed into rescue if any lock fails.
+lock_ufs_protected_luns() {
+    locked_disks=0
+    locked_parts=0
+    for blk in /sys/class/block/*; do
+        [ -e "$blk" ] || continue
+        lun=$(ufs_lun_of "$blk") || continue
+        [ "$lun" != 0 ] || continue
+        name=${blk##*/}
+        dev=/dev/$name
+        [ -b "$dev" ] || continue
+        blockdev --setro "$dev" || rescue "failed to set RO on UFS LUN $lun ($dev)"
+        ro=$(cat "$blk/ro" 2>/dev/null)
+        [ "$ro" = 1 ] || rescue "UFS LUN $lun ($dev) ro flag is '$ro', expected 1"
+        if [ -r "$blk/partition" ]; then
+            locked_parts=$((locked_parts + 1))
+        else
+            locked_disks=$((locked_disks + 1))
+        fi
+    done
+    return 0
+}
+
+ufs_block_sig() {
+    sig=
+    for blk in /sys/class/block/*; do
+        [ -e "$blk" ] || continue
+        lun=$(ufs_lun_of "$blk") || continue
+        sig="${sig}${blk##*/}:${lun};"
+    done
+    printf '%s\n' "$sig"
+}
+
+# Wait for both the requested root partition and internal UFS enumeration to settle.
+previous=
+prev_ufs=
+settled=0
+tries=0
+while [ "$tries" -lt 30 ]; do
+    lock_ufs_protected_luns
+    cur_ufs=$(ufs_block_sig)
+    target=
+    for part in /sys/class/block/*; do
+        [ -r "$part/partition" ] || continue
+        if [ "$root_bus" = usb ]; then
+            usb_parent "$part" || continue
+        else
+            lun=$(ufs_lun_of "$part") || continue
+            [ "$lun" = 0 ] || continue
+        fi
+        device=/dev/${part##*/}
+        [ -b "$device" ] || continue
+        uuid=$(blkid -p -n ext4 -o value -s UUID "$device") || continue
+        [ "$uuid" = "$expected" ] || continue
+        [ -z "$target" ] || rescue "multiple $root_bus ext4 partitions match $expected"
+        target=$device
+    done
+    if [ -n "$target" ] && [ "$target" = "$previous" ] && [ "$cur_ufs" = "$prev_ufs" ]; then
+        settled=$((settled + 1))
+        [ "$settled" -lt 3 ] || break
+    else
+        settled=0
+    fi
+    previous=$target
+    prev_ufs=$cur_ufs
+    tries=$((tries + 1))
+    sleep 1
+done
+[ "$settled" -ge 3 ] || rescue "$root_bus ext4 UUID $expected missing or unstable"
+
+# Final read-only enforcement pass on UFS LUN 1..N before touching rootfs.
+lock_ufs_protected_luns
+echo "DEBIAN UFS: protected non-zero UFS LUNs locked RO (disks=$locked_disks parts=$locked_parts)"
+echo "<6>DEBIAN UFS: protected non-zero UFS LUNs locked RO (disks=$locked_disks parts=$locked_parts)" >/dev/kmsg
+
+# Inspect root identity before journal replay or writable mount.
+mount -t ext4 -o ro,noload "$target" /newroot || rescue "cannot inspect $target"
+(cd "/newroot$fw" && sha256sum -c "$fw/SHA256SUMS") ||
+    rescue "$root_bus root lacks the matching Adreno firmware"
+[ -x /newroot/usr/lib/systemd/systemd ] &&
+    awk -v uuid="UUID=$expected" '$1 == uuid && $2 == "/" && $3 == "ext4" {found++} END {exit found != 1}' /newroot/etc/fstab ||
+    rescue "Debian root identity or init does not match $expected"
+umount /newroot || rescue 'cannot release read-only check'
+mount -t ext4 -o rw "$target" /newroot || rescue "cannot mount $target writable"
+
+# One last RO guard pass immediately before switch_root.
+lock_ufs_protected_luns
+echo "DEBIAN ROOT: $target UUID=$expected $root_bus ext4; starting systemd"
+moved=
+for fs in sys proc dev; do
+    if ! mount -o move "/$fs" "/newroot/$fs"; then
+        for rollback in $moved; do mount -o move "/newroot/$rollback" "/$rollback"; done
+        rescue "cannot hand /$fs to systemd"
+    fi
+    moved="$fs $moved"
+done
+exec switch_root -c /dev/console /newroot /sbin/init

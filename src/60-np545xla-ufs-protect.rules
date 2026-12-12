@@ -1,0 +1,5 @@
+# Strictly protect Qualcomm boot/firmware/RF calibration UFS LUNs (LUN 1-5)
+# on Samsung Galaxy Book Go 5G (NP545XLA / 1d84000.ufshc).
+# Only LUN 0 (SCSI H:0:0:0) is writable OS storage; all other LUNs and their
+# partitions are forced kernel read-only (BLKROSET) and hidden from UDisks2.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd*", DEVPATH=="*/1d84000.ufshc/*", DEVPATH!="*/target[0-9]*:0:0/[0-9]*:0:0:0/block/*", RUN+="/usr/sbin/blockdev --setro /dev/%k", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
