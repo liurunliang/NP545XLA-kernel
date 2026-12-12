@@ -1,0 +1,28 @@
+[Unit]
+Description=Load NP545XLA ADSP, Slimbus, WCD934x, SoundWire, and QDSP6 audio modules
+ConditionKernelCommandLine=np545.audio=1
+After=systemd-modules-load.service local-fs.target
+
+[Service]
+Type=oneshot
+# Stage 1: PD-Mapper, GLink/QRTR transport, ADSP remoteproc, and APR/QDSP6
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio qcom_pd_mapper
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio qcom_glink_smem
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio qrtr-smd
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio qcom_q6v5_pas
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio apr
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio q6core
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio q6afe-dai
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio q6asm-dai
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio q6routing
+# Stage 2/3: Slimbus NGD, WCD934x MFD/GPIO/Codec, SoundWire, and speaker amps
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio slim-qcom-ngd-ctrl
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio wcd934x
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio gpio-wcd934x
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio soundwire-qcom
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio snd-soc-wcd934x
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio snd-soc-wsa881x
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio snd-soc-simple-amplifier
+# Stage 4: ASoC machine driver (qcom,sdm845-sndcard)
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-audio snd-soc-sdm845
+RemainAfterExit=yes

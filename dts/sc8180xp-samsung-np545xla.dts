@@ -21,6 +21,9 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 #include "sc8180x.dtsi"
 #include "sc8180x-pmics.dtsi"
 
@@ -70,8 +73,9 @@
 			no-map;
 		};
 
+		/* Expanded to 36 MiB: Samsung qcadsp8180.mbn ELF PT_LOAD spans 34 MiB */
 		adsp_mem: adsp-region@90800000 {
-			reg = <0x0 0x90800000 0x0 0x1c00000>;
+			reg = <0x0 0x90800000 0x0 0x2400000>;
 			no-map;
 		};
 
@@ -96,6 +100,114 @@
 		regulator-always-on;
 		regulator-boot-on;
 		vin-supply = <&vph_pwr>;
+	};
+
+	/* DSDT PEP0 AUDD component 4 (0xA3): speaker amplifier power rail.
+	 * Must remain powered for WSA881x SoundWire enumeration/resume; idle
+	 * power is gated by WSA881x SD_N (wcdgpio 1/2).
+	 */
+	vreg_spkr_amp: regulator-spkr-amp {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_spkr_amp";
+		gpio = <&tlmm 163 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	sound: sound {
+		compatible = "qcom,sdm845-sndcard";
+		model = "Samsung-NP545XLA";
+
+		audio-routing =
+			"RX_BIAS", "MCLK",
+			"AMIC2", "MIC BIAS2",
+			"DMIC0", "MCLK",
+			"DMIC0", "MIC BIAS1",
+			"DMIC1", "MCLK",
+			"DMIC1", "MIC BIAS1",
+			"SpkrLeft IN", "SPK1 OUT",
+			"SpkrRight IN", "SPK2 OUT";
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+		};
+
+		mm3-dai-link {
+			link-name = "MultiMedia3";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+			};
+		};
+
+		mm4-dai-link {
+			link-name = "MultiMedia4";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+			};
+		};
+
+		slim-dai-link {
+			link-name = "SLIM Playback";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&left_spkr>, <&right_spkr>, <&swm 0>, <&wcd9340 0>;
+			};
+		};
+
+		slimcap-dai-link {
+			link-name = "SLIM Capture";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9340 1>;
+			};
+		};
+
+		slim-wcd-dai-link {
+			link-name = "SLIM WCD Playback";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_1_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9340 2>;
+			};
+		};
+
+		slimcap-wcd-dai-link {
+			link-name = "SLIM WCD Capture";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_1_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9340 3>;
+			};
+		};
 	};
 };
 
@@ -644,13 +756,13 @@
 	remote-endpoint = <&samsung_edp_in>;
 };
 
-/* ==================== Remoteprocs ==================== */
+/* ==================== Remoteprocs & Built-in Audio ==================== */
 
 &remoteproc_mpss {
 	memory-region = <&mpss_mem>;
 	firmware-name = "qcom/sc8180x/SAMSUNG/NP545XLA/qcmpss8180_nm.mbn";
 
-	status = "okay";
+	status = "disabled";
 };
 
 &remoteproc_adsp {
@@ -658,13 +770,203 @@
 	firmware-name = "qcom/sc8180x/SAMSUNG/NP545XLA/qcadsp8180.mbn";
 
 	status = "okay";
+
+	glink-edge {
+		apr {
+			compatible = "qcom,apr-v2";
+			qcom,glink-channels = "apr_audio_svc";
+			qcom,domain = <APR_DOMAIN_ADSP>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			qcom,intents = <512 20>;
+
+			q6core: service@3 {
+				reg = <APR_SVC_ADSP_CORE>;
+				compatible = "qcom,q6core";
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			q6afe: service@4 {
+				compatible = "qcom,q6afe";
+				reg = <APR_SVC_AFE>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+
+				q6afedai: dais {
+					compatible = "qcom,q6afe-dais";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#sound-dai-cells = <1>;
+				};
+			};
+
+			q6asm: service@7 {
+				compatible = "qcom,q6asm";
+				reg = <APR_SVC_ASM>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+
+				q6asmdai: dais {
+					compatible = "qcom,q6asm-dais";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#sound-dai-cells = <1>;
+					iommus = <&apps_smmu 0x1b21 0x0>;
+
+					dai@0 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+					};
+
+					dai@1 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+					};
+
+					dai@2 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+					};
+
+					dai@3 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+					};
+				};
+			};
+
+			q6adm: service@8 {
+				compatible = "qcom,q6adm";
+				reg = <APR_SVC_ADM>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+
+				q6routing: routing {
+					compatible = "qcom,q6adm-routing";
+					#sound-dai-cells = <0>;
+				};
+			};
+		};
+	};
 };
 
 &remoteproc_cdsp {
 	memory-region = <&cdsp_mem>;
 	firmware-name = "qcom/sc8180x/SAMSUNG/NP545XLA/qccdsp8180.mbn";
 
-	status = "okay";
+	status = "disabled";
+};
+
+&soc {
+	/* DSDT BAM5 + IORT 07030001 -> SID 0x1b46 */
+	slimbam: dma-controller@17184000 {
+		compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+		qcom,controlled-remotely;
+		reg = <0 0x17184000 0 0x32000>;
+		num-channels = <23>;
+		interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
+		#dma-cells = <1>;
+		qcom,ee = <1>;
+		qcom,num-ees = <4>;
+		iommus = <&apps_smmu 0x1b46 0x0>;
+	};
+
+	/* DSDT SLM1 + WCD9341 codec + dual WSA881x SoundWire speaker amps */
+	slim: slim-ngd@171c0000 {
+		compatible = "qcom,slim-ngd-v2.1.0";
+		reg = <0 0x171c0000 0 0x2c000>;
+		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
+		dmas = <&slimbam 3>, <&slimbam 4>;
+		dma-names = "rx", "tx";
+		iommus = <&apps_smmu 0x1b46 0x0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		ngd@1 {
+			reg = <1>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			wcd9340_ifd: ifd@0,0 {
+				compatible = "slim217,250";
+				reg = <0 0>;
+			};
+
+			wcd9340: codec@1,0 {
+				compatible = "slim217,250";
+				reg = <1 0>;
+				slim-ifc-dev = <&wcd9340_ifd>;
+				#sound-dai-cells = <1>;
+
+				interrupts-extended = <&tlmm 123 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				reset-gpios = <&tlmm 143 GPIO_ACTIVE_HIGH>;
+
+				clock-names = "extclk";
+				clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+				#clock-cells = <0>;
+				clock-frequency = <9600000>;
+				clock-output-names = "mclk";
+
+				pinctrl-0 = <&wcd_intr_default>;
+				pinctrl-names = "default";
+
+				vdd-buck-supply = <&vreg_s4a_1p8>;
+				vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+				vdd-tx-supply = <&vreg_s4a_1p8>;
+				vdd-rx-supply = <&vreg_s4a_1p8>;
+				vdd-io-supply = <&vreg_s4a_1p8>;
+
+				qcom,micbias1-microvolt = <1800000>;
+				qcom,micbias2-microvolt = <1800000>;
+				qcom,micbias3-microvolt = <1800000>;
+				qcom,micbias4-microvolt = <1800000>;
+				qcom,mbhc-buttons-vthreshold-microvolt =
+					<75000 150000 237000 500000 500000 500000 500000 500000>;
+				qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+				qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				wcdgpio: gpio-controller@42 {
+					compatible = "qcom,wcd9340-gpio";
+					gpio-controller;
+					#gpio-cells = <2>;
+					reg = <0x42 0x2>;
+				};
+
+				swm: soundwire@c85 {
+					compatible = "qcom,soundwire-v1.3.0";
+					reg = <0xc85 0x40>;
+					interrupts-extended = <&wcd9340 20>;
+					qcom,dout-ports = <6>;
+					qcom,din-ports = <2>;
+					qcom,ports-sinterval-low = /bits/ 8 <0x07 0x1f 0x3f 0x07 0x1f 0x3f 0x0f 0x0f>;
+					qcom,ports-offset1 = /bits/ 8 <0x01 0x02 0x0c 0x06 0x12 0x0d 0x07 0x0a>;
+					qcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x1f 0x00 0x00 0x1f 0x00 0x00>;
+					#sound-dai-cells = <1>;
+					clocks = <&wcd9340>;
+					clock-names = "iface";
+					#address-cells = <2>;
+					#size-cells = <0>;
+
+					left_spkr: speaker@0,3 {
+						compatible = "sdw10217211000";
+						reg = <0 3>;
+						powerdown-gpios = <&wcdgpio 1 GPIO_ACTIVE_LOW>;
+						#thermal-sensor-cells = <0>;
+						sound-name-prefix = "SpkrLeft";
+						#sound-dai-cells = <0>;
+					};
+
+					right_spkr: speaker@0,4 {
+						compatible = "sdw10217211000";
+						reg = <0 4>;
+						powerdown-gpios = <&wcdgpio 2 GPIO_ACTIVE_LOW>;
+						#thermal-sensor-cells = <0>;
+						sound-name-prefix = "SpkrRight";
+						#sound-dai-cells = <0>;
+					};
+				};
+			};
+		};
+	};
 };
 
 /* ==================== WiFi ==================== */
@@ -926,5 +1228,13 @@
 			bias-pull-up;
 			drive-strength = <2>;
 		};
+	};
+
+	/* WCD9341 codec IRQ (DSDT AUDD GpioInt 256 -> PDC 91 -> GPIO123) */
+	wcd_intr_default: wcd-intr-default-state {
+		pins = "gpio123";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
 	};
 };

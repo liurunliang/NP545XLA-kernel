@@ -18,6 +18,7 @@ Follow the stages described in the [project build overview](../README.md#getting
 | [X11, Wayland, and Adreno](debian-graphics.md) | Rendering and presentation checks, physical desktop acceptance, and fallback sessions. |
 | [Camera](debian-camera.md) | Separate GPIO166/UVC entry, repeated 720p capture, and known startup/decoder limits. |
 | [MicroSD reader](debian-sdcard.md) | DSDT/IORT `SDC2` (`mmc@8804000`) analysis, `LDO17_E`/`LDO6_C` + `GPIO96` active-low DTB patching, UHS-I DDR50 R/W and `s2idle` acceptance, and 2026-12-10 promotion to Latest. |
+| [Built-in audio](debian-audio.md) | Signed ADSP (`qcadsp8180.mbn`), APR QDSP6 (`q6asm`/`q6asm-dai` fixes), Slimbus (`SLM1`/`BAM5`, `qcom-ngd-ctrl` race fix), WCD9341/MBHC (1500 ms button debounce), dual SoundWire WSA881x (`GPIO 163` `vreg_spkr_amp` + resume retry), 4-PCM single-profile ALSA UCM2/PipeWire `HiFi`, KDE Firefox & `s2idle` acceptance, and 2026-12-12 promotion to Latest. |
 | [Battery](debian-battery.md) | Read-only power_supply module, discharge measurements, and timed s2idle energy measurement. |
 | [Charging diagnostics](charge-diagnostics.md) | S2MM005 and BQ25710 read-only observations before active charging recovery. |
 | [Charging keepalive](bq25710-keepalive.md) | Earlier isolated watchdog-refresh experiment and its acceptance results. |
