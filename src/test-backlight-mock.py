@@ -10,7 +10,7 @@ source = (repo / 'src/debian-backlight/np545_sleep_backlight.c').read_text()
 # Extract the core driver state machine, backlight ops, PM ops, lid work, and remove.
 body = source[source.index('#define PWM_BASE'):source.index('static ssize_t recover_store')]
 body += '\n' + source[source.index('static void lid_work'):source.index('static void lid_changed')]
-body += '\n' + source[source.index('static void teardown_lid'):source.index('static int __init np545_probe')]
+body += '\n' + source[source.index('static void teardown_blanking'):source.index('static int __init np545_probe')]
 body += '\n' + source[source.index('static void np545_remove'):source.index('static const struct dev_pm_ops')]
 
 prefix = r'''
@@ -45,8 +45,30 @@ typedef struct spinlock spinlock_t;
 struct work_struct { int dummy; };
 struct delayed_work { struct work_struct work; int queued; unsigned int delay_ms; };
 struct device_node { int refs; };
-struct input_handler { int registered; };
+struct input_handler { const char *name; int registered; };
 struct input_handle { void *dev; };
+struct drm_panel;
+struct drm_panel_follower;
+struct drm_panel_follower_funcs {
+	int (*panel_prepared)(struct drm_panel_follower *follower);
+	int (*panel_unpreparing)(struct drm_panel_follower *follower);
+	int (*panel_enabled)(struct drm_panel_follower *follower);
+	int (*panel_disabling)(struct drm_panel_follower *follower);
+};
+struct drm_panel {
+	int enabled;
+	int follower_removed;
+};
+struct drm_panel_follower {
+	const struct drm_panel_follower_funcs *funcs;
+	struct drm_panel *panel;
+};
+static void drm_panel_remove_follower(struct drm_panel_follower *follower) {
+	assert(follower && follower->panel && !follower->panel->follower_removed);
+	if (follower->panel->enabled && follower->funcs && follower->funcs->panel_disabling)
+		follower->funcs->panel_disabling(follower);
+	follower->panel->follower_removed = 1;
+}
 
 static struct delayed_work *to_delayed_work(struct work_struct *w) {
 	return container_of(w, struct delayed_work, work);
@@ -105,9 +127,6 @@ static void *bl_get_data(struct backlight_device *bd) { return bd->data; }
 static bool backlight_is_blank(const struct backlight_device *bd) {
 	return bd->props.power != BACKLIGHT_POWER_ON ||
 	       (bd->props.state & (BL_CORE_SUSPENDED | BL_CORE_FBBLANK));
-}
-static int backlight_get_brightness(const struct backlight_device *bd) {
-	return backlight_is_blank(bd) ? 0 : bd->props.brightness;
 }
 static void backlight_device_unregister(struct backlight_device *bd) {
 	assert(bd && !bd->unregistered);
@@ -180,11 +199,14 @@ int main(void) {
 		.props = { .brightness = 0x117, .max_brightness = 511, .power = BACKLIGHT_POWER_ON },
 		.ops = &np545_bl_ops,
 	};
+	struct drm_panel panel = { .enabled = 1, .follower_removed = 0 };
 	struct np545_backlight light = {
 		.map = &m,
 		.bd = &bd,
 		.keys_node = &keys_node,
-		.handler = { .registered = 1 },
+		.handler = { .name = "mock-lid", .registered = 1 },
+		.panel_follower = { .funcs = &np545_panel_follower_funcs, .panel = &panel },
+		.panel_following = true,
 	};
 	struct device dev = { .data = &light, .parent = &pmic };
 	light.dev = &dev;
@@ -205,9 +227,34 @@ int main(void) {
 	assert(bl_set(&bd, 256, BACKLIGHT_POWER_ON) == 0);
 	assert(hw_word(&m) == 0xa100 && light.original == 0xa100 && np545_bl_get_brightness(&bd) == 256);
 
-	/* 3. bl_power off blanks hardware while keeping bd.props.brightness; power on restores it. */
+	/* 3. bl_power off blanks hardware via reconcile while keeping light.original;
+	 *    lid close/open and suspend/resume while bl_power off preserve original brightness. */
 	assert(bl_set(&bd, 256, BACKLIGHT_POWER_OFF) == 0);
-	assert(hw_word(&m) == 0xa000 && bd.props.brightness == 256 && np545_bl_get_brightness(&bd) == 0);
+	assert(light.state == BLANKED && refs == 1 && light.bd_off);
+	assert(hw_word(&m) == 0xa000 && light.original == 0xa100 && bd.props.brightness == 256);
+	assert(np545_bl_get_brightness(&bd) == 0);
+	/* Updating brightness while bl_power off remembers new target without HW I/O. */
+	int writes = m.writes;
+	assert(bl_set(&bd, 300, BACKLIGHT_POWER_OFF) == 0);
+	assert(m.writes == writes && hw_word(&m) == 0xa000 && light.original == (0xa000 | 300));
+	/* Lid close + open while bl_power off keeps hardware dark and original=300 intact. */
+	set_lid_state(&light, true);
+	lid_work(&light.lid_work.work);
+	assert(light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000);
+	set_lid_state(&light, false);
+	lid_work(&light.lid_work.work);
+	assert(light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000 && light.original == (0xa000 | 300));
+	/* PM suspend + firmware drift + resume while bl_power off reasserts 0 and keeps original=300. */
+	assert(np545_suspend_active(&dev) == 0 && light.state == BLANKED && refs == 1);
+	m.byte[0x44] = 0x77;
+	np545_complete(&dev);
+	assert(light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000 && light.original == (0xa000 | 300));
+	/* recover refuses while bl_power off. */
+	assert(manual_restore(&dev, false) == -EBUSY);
+	/* bl_power on restores the preserved target brightness (300), then restore 256 for later steps. */
+	assert(bl_set(&bd, 300, BACKLIGHT_POWER_ON) == 0);
+	assert(light.state == IDLE && refs == 0 && !light.bd_off && hw_word(&m) == (0xa000 | 300));
+	assert(np545_bl_get_brightness(&bd) == 300);
 	assert(bl_set(&bd, 256, BACKLIGHT_POWER_ON) == 0);
 	assert(hw_word(&m) == 0xa100 && np545_bl_get_brightness(&bd) == 256);
 
@@ -217,7 +264,7 @@ int main(void) {
 	assert(light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000);
 	assert(np545_bl_get_brightness(&bd) == 0 && bd.props.brightness == 256);
 
-	int writes = m.writes;
+	writes = m.writes;
 	assert(bl_set(&bd, 400, BACKLIGHT_POWER_ON) == 0);
 	assert(m.writes == writes && hw_word(&m) == 0xa000 && light.original == (0xa000 | 400));
 	assert(np545_bl_get_brightness(&bd) == 0);
@@ -277,25 +324,97 @@ int main(void) {
 	assert(bl_set(&bd, 250, BACKLIGHT_POWER_ON) == -EHOSTDOWN && m.writes == writes && light.original == (0xa000 | 200));
 	arb.active = 1;
 
-	/* 10. Disarm refuses subsequent backlight writes and performs no I/O on get_brightness. */
-	set_lid_state(&light, true);
+	/* 10. DRM panel follower DPMS off/on: Dim (108) -> Turn off screen -> wake brightness race. */
+	assert(bl_set(&bd, 108, BACKLIGHT_POWER_ON) == 0);
+	assert(hw_word(&m) == (0xa000 | 108) && light.state == IDLE && refs == 0);
+	panel.enabled = 0;
+	assert(np545_panel_disabling(&light.panel_follower) == 0);
+	assert(light.panel_off && light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000);
+	assert(np545_bl_get_brightness(&bd) == 0 && light.original == (0xa000 | 108));
+	assert(manual_restore(&dev, false) == -EBUSY);
+	/* Race A: PowerDevil restores 358 before KWin enables eDP; no HW write until panel_enabled. */
+	writes = m.writes;
+	assert(bl_set(&bd, 358, BACKLIGHT_POWER_ON) == 0);
+	assert(m.writes == writes && hw_word(&m) == 0xa000 && light.original == (0xa000 | 358));
+	panel.enabled = 1;
+	assert(np545_panel_enabled(&light.panel_follower) == 0);
+	assert(!light.panel_off && light.state == IDLE && refs == 0 && hw_word(&m) == (0xa000 | 358));
+	assert(np545_bl_get_brightness(&bd) == 358);
+
+	/* 11. DPMS off across s2idle suspend with firmware drift stays blanked on resume until DPMS on. */
+	panel.enabled = 0;
+	assert(np545_panel_disabling(&light.panel_follower) == 0);
+	assert(np545_suspend_active(&dev) == 0 && light.state == BLANKED && refs == 1);
+	m.byte[0x44] = 0x42;
+	np545_complete(&dev);
+	assert(light.panel_off && light.state == BLANKED && refs == 1 && hw_word(&m) == 0xa000);
+	/* Also test panel_enabled during PM resume (while pm_suspended=true) defers brightening to complete. */
+	assert(np545_suspend_active(&dev) == 0 && light.pm_suspended);
+	panel.enabled = 1;
+	assert(np545_panel_enabled(&light.panel_follower) == 0);
+	assert(!light.panel_off && light.state == BLANKED && hw_word(&m) == 0xa000);
+	np545_complete(&dev);
+	assert(light.state == IDLE && refs == 0 && hw_word(&m) == (0xa000 | 358));
+
+	/* 12. DPMS off + lid closed + bl_power off independence and transient panel_enabled retry. */
+	panel.enabled = 0;
+	assert(np545_panel_disabling(&light.panel_follower) == 0);
+	assert(bl_set(&bd, 200, BACKLIGHT_POWER_OFF) == 0);
+	assert(light.bd_off && light.original == (0xa000 | 200) && hw_word(&m) == 0xa000);
+	panel.enabled = 1;
+	assert(np545_panel_enabled(&light.panel_follower) == 0);
+	assert(!light.panel_off && light.bd_off && light.state == BLANKED && hw_word(&m) == 0xa000);
+	assert(bl_set(&bd, 200, BACKLIGHT_POWER_ON) == 0);
+	assert(light.state == IDLE && refs == 0 && hw_word(&m) == (0xa000 | 200));
+	/* Transient bus error on panel_enabled queues retry and lid_work recovers. */
+	panel.enabled = 0;
+	assert(np545_panel_disabling(&light.panel_follower) == 0);
+	m.fail_after = -1;
+	panel.enabled = 1;
+	assert(np545_panel_enabled(&light.panel_follower) == -EIO);
+	assert(light.state == NEEDS_RESTORE && light.lid_work.queued);
+	m.fail_after = 0;
 	lid_work(&light.lid_work.work);
+	assert(light.state == IDLE && refs == 0 && hw_word(&m) == (0xa000 | 200));
+
+	/* 13. Disarm restores even while DPMS off, refuses subsequent backlight writes, and no HW I/O on get. */
+	panel.enabled = 0;
+	assert(np545_panel_disabling(&light.panel_follower) == 0);
+	assert(light.state == BLANKED && refs == 1);
 	assert(manual_restore(&dev, true) == 0 && light.disarmed && light.state == IDLE && refs == 0);
 	assert(hw_word(&m) == (0xa000 | 200));
 	writes = m.writes;
 	assert(bl_set(&bd, 100, BACKLIGHT_POWER_ON) == -ENODEV && m.writes == writes);
 	assert(np545_bl_get_brightness(&bd) == 200);
 
-	/* 11. Device removal unregisters backlight first, cleans up handler/node, and restores if blanked. */
+	/* 14. Device removal unregisters backlight, detaches panel follower cleanly (without spurious blank
+	 *     when panel is enabled), cleans up handler/node, and restores if blanked. */
 	light.disarmed = false;
+	light.panel_off = false;
+	panel.enabled = 1;
+	writes = m.writes;
+	struct platform_device pdev_on = { .dev = dev };
+	np545_remove(&pdev_on);
+	assert(bd.unregistered == 1 && panel.follower_removed == 1 && !light.panel_following);
+	assert(!light.handler.registered && keys_node.refs == 0);
+	assert(light.state == IDLE && refs == 0 && m.writes == writes && hw_word(&m) == (0xa000 | 200));
+
+	/* Forced removal while blanked still restores hardware cleanly. */
+	bd.unregistered = 0;
+	panel.follower_removed = 0;
+	panel.enabled = 0;
+	light.disarmed = false;
+	light.panel_following = true;
+	light.handler.registered = 1;
+	keys_node.refs = 1;
 	assert(np545_suspend_active(&dev) == 0 && light.state == BLANKED && refs == 1);
 	struct platform_device pdev = { .dev = dev };
 	np545_remove(&pdev);
-	assert(bd.unregistered == 1 && !light.handler.registered && keys_node.refs == 0);
+	assert(bd.unregistered == 1 && panel.follower_removed == 1 && !light.handler.registered && keys_node.refs == 0);
 	assert(light.state == IDLE && refs == 0 && hw_word(&m) == (0xa000 | 200));
 	assert(arb.holds == 0 && bus.holds == 0 && pmic.holds == 0);
 
-	puts("PASS: all backlight_device, lid/suspend, race, NEEDS_RESTORE, disarm, and remove invariants verified.");
+	puts("PASS: all 14 backlight_device, bl_power, DPMS follower, lid/suspend, race, retry, disarm, and remove invariants verified.");
 	return 0;
 }
 '''

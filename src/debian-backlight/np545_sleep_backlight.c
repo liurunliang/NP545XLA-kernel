@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Standard backlight control and lid/sleep blanking for the Samsung NP545XLA. */
+#include <drm/drm_panel.h>
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/input.h>
@@ -28,16 +29,27 @@ struct np545_backlight {
 	struct device_node *keys_node;
 	struct input_handler handler;
 	struct input_handle handle;
+	struct drm_panel_follower panel_follower;
 	struct delayed_work lid_work;
 	spinlock_t schedule_lock;
 	unsigned int retries;
 	bool lid_closed;	/* Published by the input callback under event_lock. */
 	bool pm_suspended;
+	bool bd_off;
+	bool panel_off;
+	bool panel_following;
 	bool disarmed;
 	u16 original;
 	u16 pending_word;
 	enum light_state state;
 };
+
+static bool want_dark(const struct np545_backlight *light)
+{
+	return !light->disarmed &&
+	       (light->pm_suspended || READ_ONCE(light->lid_closed) ||
+		light->bd_off || light->panel_off);
+}
 
 static int verify_channel(struct regmap *map)
 {
@@ -209,13 +221,38 @@ static int read_current_duty(struct np545_backlight *light, const char *reason)
 	return ret ? ret : (int)(raw & DUTY_MASK);
 }
 
+static int reconcile(struct np545_backlight *light, const char *reason)
+{
+	bool closed = READ_ONCE(light->lid_closed);
+	bool dark = want_dark(light);
+
+	if (!reason) {
+		if (!dark)
+			reason = "restore";
+		else if (closed)
+			reason = "lid close";
+		else if (light->panel_off)
+			reason = "panel disable";
+		else if (light->bd_off)
+			reason = "bl_power off";
+		else
+			reason = "blank";
+	}
+
+	if ((dark && light->state == BLANKED) || (!dark && light->state == IDLE))
+		return 0;
+	return while_bus_active(light, dark ? blank : restore, reason);
+}
+
 /* Lock order: bd->update_lock -> bd->ops_lock -> light->lock. Never call into
  * the backlight core while holding light->lock.
  */
 static int np545_bl_update_status(struct backlight_device *bd)
 {
 	struct np545_backlight *light = bl_get_data(bd);
-	u16 duty = backlight_get_brightness(bd) & DUTY_MASK;
+	u16 duty = bd->props.brightness & DUTY_MASK;
+	bool bd_off = backlight_is_blank(bd);
+	bool prev_bd_off;
 	u16 word;
 	int ret = 0;
 
@@ -224,23 +261,37 @@ static int np545_bl_update_status(struct backlight_device *bd)
 		ret = -ENODEV;
 		goto out;
 	}
+	prev_bd_off = light->bd_off;
 	word = (light->original & ~DUTY_MASK) | duty;
-	if (light->pm_suspended || READ_ONCE(light->lid_closed)) {
-		/* Keep hardware blanked during lid closure or s2idle while
-		 * remembering the user's new target for open/resume.
+	if (light->pm_suspended || READ_ONCE(light->lid_closed) || light->panel_off) {
+		/* Keep hardware blanked during lid closure, s2idle, or DPMS off
+		 * while remembering the user's new brightness and bl_power state.
 		 */
 		light->original = word;
+		light->bd_off = bd_off;
+		goto out;
+	}
+	if (bd_off) {
+		light->bd_off = true;
+		ret = reconcile(light, "bl_power off");
+		if (ret)
+			light->bd_off = prev_bd_off;
+		else
+			light->original = word;
 		goto out;
 	}
 	if (light->state != IDLE) {
 		light->original = word;
-		ret = while_bus_active(light, restore, "backlight");
+		light->bd_off = false;
+		ret = while_bus_active(light, restore, prev_bd_off ? "bl_power on" : "backlight");
 		goto out;
 	}
 	light->pending_word = word;
 	ret = while_bus_active(light, apply_pending_word, "backlight");
-	if (!ret)
+	if (!ret) {
 		light->original = word;
+		light->bd_off = false;
+	}
 out:
 	mutex_unlock(&light->lock);
 	return ret;
@@ -272,19 +323,6 @@ static const struct backlight_ops np545_bl_ops = {
 	.update_status = np545_bl_update_status,
 	.get_brightness = np545_bl_get_brightness,
 };
-
-static int reconcile(struct np545_backlight *light, const char *reason)
-{
-	bool closed = READ_ONCE(light->lid_closed);
-	bool dark = !light->disarmed && (light->pm_suspended || closed);
-
-	if (!reason)
-		reason = closed ? "lid close" : "lid open";
-
-	if ((dark && light->state == BLANKED) || (!dark && light->state == IDLE))
-		return 0;
-	return while_bus_active(light, dark ? blank : restore, reason);
-}
 
 static void retry_lid_work(struct np545_backlight *light, int error)
 {
@@ -329,6 +367,45 @@ static void reset_retries(struct np545_backlight *light)
 	spin_unlock_irqrestore(&light->schedule_lock, flags);
 }
 
+static int np545_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct np545_backlight *light =
+		container_of(follower, struct np545_backlight, panel_follower);
+	int ret = 0;
+
+	mutex_lock(&light->lock);
+	light->panel_off = false;
+	if (!light->pm_suspended && !light->disarmed) {
+		reset_retries(light);
+		ret = reconcile(light, "panel enable");
+		retry_lid_work(light, ret);
+	}
+	mutex_unlock(&light->lock);
+	return ret;
+}
+
+static int np545_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct np545_backlight *light =
+		container_of(follower, struct np545_backlight, panel_follower);
+	int ret = 0;
+
+	mutex_lock(&light->lock);
+	light->panel_off = true;
+	if (!light->pm_suspended && !light->disarmed) {
+		reset_retries(light);
+		ret = reconcile(light, "panel disable");
+		retry_lid_work(light, ret);
+	}
+	mutex_unlock(&light->lock);
+	return ret;
+}
+
+static const struct drm_panel_follower_funcs np545_panel_follower_funcs = {
+	.panel_enabled = np545_panel_enabled,
+	.panel_disabling = np545_panel_disabling,
+};
+
 static int np545_suspend_active(struct device *dev)
 {
 	struct np545_backlight *light = dev_get_drvdata(dev);
@@ -349,7 +426,7 @@ static int np545_suspend_active(struct device *dev)
 	return ret;
 }
 
-static int verify_closed_after_sleep(struct np545_backlight *light, const char *reason)
+static int verify_blanked_after_sleep(struct np545_backlight *light, const char *reason)
 {
 	u16 raw, dark = light->original & ~DUTY_MASK;
 	int ret = verify_channel(light->map);
@@ -359,7 +436,7 @@ static int verify_closed_after_sleep(struct np545_backlight *light, const char *
 	if (!ret && raw != dark) {
 		ret = set_duty(light->map, dark);
 		if (!ret)
-			dev_info(light->dev, "%s: reasserted PWM duty 0 for closed lid\n", reason);
+			dev_info(light->dev, "%s: reasserted PWM duty 0 while blanked\n", reason);
 	}
 	if (!ret)
 		light->state = BLANKED;
@@ -374,12 +451,12 @@ static int np545_resume(struct device *dev)
 	mutex_lock(&light->lock);
 	light->pm_suspended = false;
 	reset_retries(light);
-	if (!light->disarmed && READ_ONCE(light->lid_closed) && light->state == BLANKED) {
+	if (want_dark(light) && light->state == BLANKED) {
 		/* Firmware may have changed duty while asleep. Keep the original
 		 * and require a fresh hardware read before declaring it blanked.
 		 */
 		light->state = NEEDS_RESTORE;
-		ret = while_bus_active(light, verify_closed_after_sleep, "PM resume");
+		ret = while_bus_active(light, verify_blanked_after_sleep, "PM resume");
 	} else {
 		ret = reconcile(light, "PM resume");
 	}
@@ -412,7 +489,7 @@ static int manual_restore(struct device *dev, bool disarm)
 	int ret;
 
 	mutex_lock(&light->lock);
-	if (light->pm_suspended || (!disarm && !light->disarmed && READ_ONCE(light->lid_closed))) {
+	if (light->pm_suspended || (!disarm && want_dark(light))) {
 		ret = -EBUSY;
 	} else {
 		if (disarm) {
@@ -551,12 +628,17 @@ static const struct input_device_id lid_ids[] = {
 	}, { }
 };
 
-static void teardown_lid(struct np545_backlight *light, const char *reason)
+static void teardown_blanking(struct np545_backlight *light, const char *reason)
 {
 	mutex_lock(&light->lock);
 	stop_lid_work(light);
 	mutex_unlock(&light->lock);
-	input_unregister_handler(&light->handler);
+	if (light->panel_following) {
+		drm_panel_remove_follower(&light->panel_follower);
+		light->panel_following = false;
+	}
+	if (light->handler.name)
+		input_unregister_handler(&light->handler);
 	cancel_delayed_work_sync(&light->lid_work);
 	of_node_put(light->keys_node);
 
@@ -608,10 +690,37 @@ static int __init np545_probe(struct platform_device *pdev)
 	ret = while_bus_active(light, probe_read_target, "probe");
 	if (ret)
 		return dev_err_probe(dev, ret, "board PWM signature mismatch or unreadable\n");
+	/* Follow the eDP DRM panel if linked by a DT "panel" phandle. Start with
+	 * panel_off=true: drm_panel_add_follower() synchronously calls panel_enabled()
+	 * if the panel is already on, otherwise reconcile() blanks immediately.
+	 */
+	light->panel_off = true;
+	light->panel_follower.funcs = &np545_panel_follower_funcs;
+	ret = drm_panel_add_follower(dev, &light->panel_follower);
+	if (!ret) {
+		light->panel_following = true;
+		mutex_lock(&light->lock);
+		if (light->panel_off) {
+			int blank_ret = reconcile(light, "panel init");
+
+			retry_lid_work(light, blank_ret);
+		}
+		mutex_unlock(&light->lock);
+		dev_info(dev, "following DRM panel %s for DPMS blanking\n",
+			 dev_name(light->panel_follower.panel->dev));
+	} else {
+		mutex_lock(&light->lock);
+		light->panel_off = false;
+		mutex_unlock(&light->lock);
+		if (ret == -ENODEV)
+			dev_info(dev, "no DT panel link; DPMS blanking inactive\n");
+		else
+			dev_warn(dev, "DRM panel unavailable (%d); DPMS blanking inactive\n", ret);
+	}
 	light->keys_node = of_find_node_by_path("/gpio-keys");
 	if (!of_device_is_available(light->keys_node) ||
 	    !of_device_is_compatible(light->keys_node, "gpio-keys")) {
-		of_node_put(light->keys_node);
+		teardown_blanking(light, "probe rollback");
 		return -ENODEV;
 	}
 	light->handler = (struct input_handler) {
@@ -621,7 +730,8 @@ static int __init np545_probe(struct platform_device *pdev)
 	};
 	ret = input_register_handler(&light->handler);
 	if (ret) {
-		of_node_put(light->keys_node);
+		light->handler.name = NULL;
+		teardown_blanking(light, "probe rollback");
 		return ret;
 	}
 	memset(&props, 0, sizeof(props));
@@ -635,7 +745,7 @@ static int __init np545_probe(struct platform_device *pdev)
 	if (IS_ERR(light->bd)) {
 		ret = PTR_ERR(light->bd);
 		light->bd = NULL;
-		teardown_lid(light, "probe rollback");
+		teardown_blanking(light, "probe rollback");
 		return dev_err_probe(dev, ret, "failed to register backlight device\n");
 	}
 	dev_info(dev, "registered backlight np545_backlight (initial PWM duty %u/%u)\n",
@@ -648,7 +758,7 @@ static void np545_remove(struct platform_device *pdev)
 	struct np545_backlight *light = platform_get_drvdata(pdev);
 
 	backlight_device_unregister(light->bd);
-	teardown_lid(light, "device removal");
+	teardown_blanking(light, "device removal");
 }
 
 static const struct dev_pm_ops np545_pm = {

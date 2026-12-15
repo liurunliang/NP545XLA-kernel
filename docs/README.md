@@ -12,7 +12,7 @@ Follow the stages described in the [project build overview](../README.md#getting
 | --- | --- |
 | [RAM diagnostic USB](usb-linux-diag.md) | Linux 7.0 baseline, native display, RTL8153 SSH, image verification, and recovery. |
 | [Persistent Debian USB](usb-debian.md) | Debian 13 USB root filesystem, identity persistence, QEMU checks, and the base image. |
-| [Daily desktop and lid](usb-daily.md) | Keyboard and touchpad mappings, desktop provisioning, Adreno integration, lid-edge fixes, and standard `/sys/class/backlight` brightness control + lid/sleep blanking. |
+| [Daily desktop and lid](usb-daily.md) | Keyboard and touchpad mappings, desktop provisioning, Adreno integration, lid-edge fixes, and standard `/sys/class/backlight` brightness control + lid/sleep/DPMS blanking (`7.0.0-4`). |
 | [Wi-Fi](debian-wifi.md) | QCA6390 firmware, PCIe0 single-lane PHY fix, and cold-boot observations. Association and browser acceptance are also recorded in the daily-desktop guide. |
 | [GPU firmware](debian-gpu-firmware.md) | SQE, GMU, and signed ZAP firmware preparation. |
 | [X11, Wayland, and Adreno](debian-graphics.md) | Rendering and presentation checks, physical desktop acceptance, and fallback sessions. |

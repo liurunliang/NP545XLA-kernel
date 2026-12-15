@@ -813,7 +813,7 @@
 	status = "okay";
 
 	aux-bus {
-		panel {
+		edp_panel: panel {
 			compatible = "edp-panel";
 			no-hpd;
 
@@ -1075,6 +1075,7 @@
 };
 
 &pmc8180c_lpg {
+	panel = <&edp_panel>;
 	status = "okay";
 };
 

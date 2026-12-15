@@ -161,6 +161,21 @@ src/build-lid-boot.sh output/debian-final/manifest.txt output/adreno/default-men
   * 设定自定义亮度 `360/511` 后执行 8 秒 `rtcwake + systemctl suspend`（`s2idle` `success=1, fail=0`），内核日志确认 `PM suspend: verified PWM duty 0 (saved 360)` → `PM resume: restored PWM duty 360`，唤醒后读回 `brightness=360`、`actual_brightness=360`；服务停启热重载亦正确承接当前亮度。
   * 全程复核兄弟节点 `/soc@0/spmi@c440000/pmic@5/led-controller` 下的 `red:charging`、`green:charging`、`blue:status`（`255 [np545-charger-idle]`），均未受干扰。
 
+##### DRM DPMS 关屏背光联动与 `bl_power` 状态机修复（7.0.0-4，2026-12-12）
+
+在 `7.0.0-3` 上观察到 KDE Plasma 6 Wayland 的 **Dim（自动变暗）** 可正常将硬件 PWM 降至 30%（`108/511`），但在 **Turn off screen（DPMS Off）** 时虽然 `card0-eDP-1` 已进入 `dpms=Off`，PWM 背光却仍停留在原占空比且未熄灭。同时发现 `np545_bl_update_status()` 使用 `backlight_get_brightness()` 取值会在 `bl_power=4` 时把 `0` 写进 `light->original`，导致随后合盖/休眠唤醒后丢失原目标亮度。
+
+`7.0.0-4` 在不重编内核 `Image`（保持 `CONFIG_DRM=y`、`CONFIG_BACKLIGHT_CLASS_DEVICE=m`）的前提下，通过 Linux 7.0 内建导出的标准 **`drm_panel_follower`** API 彻底解决上述问题：
+
+* **统一熄灭状态机**：[np545_sleep_backlight.c](../src/debian-backlight/np545_sleep_backlight.c) 改为直接读取 `bd->props.brightness` 作为用户目标亮度，将 `bd_off`（`backlight_is_blank(bd)`）、`panel_off`（DRM DPMS 关屏）、`lid_closed`（`SW_LID` 合盖）与 `pm_suspended`（`s2idle`）四个熄灭条件统一收敛到 `want_dark()` / `reconcile()`。任何原因触发熄灭都经 `blank()` 写入并读回 PWM `0` 且不覆写 `light->original`；睡眠恢复时若任一熄灭条件仍成立，均通过 `verify_blanked_after_sleep()` 复核硬件保持为 `0`。
+* **正向依赖的 DT `panel` 关联（零黑屏风险）**：在 [sc8180xp-samsung-np545xla.dts](../dts/sc8180xp-samsung-np545xla.dts) 为 `aux-bus/panel` 添加标签 `edp_panel`，并在 `&pmc8180c_lpg`（`/soc@0/spmi@c440000/pmic@5/pwm`）增加 `panel = <&edp_panel>;`（增量 DTB 补丁器 [patch-backlight-dpms-dtb.py](../src/patch-backlight-dpms-dtb.py) 与单测 [test-backlight-dpms-dtb.py](../src/test-backlight-dpms-dtb.py) 验证 phandle 唯一性与 `dtc -s` round-trip 隔离）。依赖方向为 `pwm → panel`，`panel-edp` 不依赖背光驱动（模块不加载也不会阻塞显示）；在缺少 `panel` 属性的旧 DTB 上 `drm_panel_add_follower()` 返回 `-ENODEV`，驱动自动降级并继续提供亮度与合盖/休眠背光控制。
+* **离线验证**：[test-backlight-mock.py](../src/test-backlight-mock.py) 扩展至 14 项 C mock 断言（覆盖 `bl_power=4` 跨合盖/休眠保留原亮度、Dim → DPMS Off → 唤醒调光竞态、DPMS Off 跨 `s2idle` 固件漂移复核、`bl_power` 与 DPMS 独立性、瞬态错误重试、`disarm` 与模块卸载防误熄屏）全部通过；[build-debian-backlight.sh](../src/build-debian-backlight.sh) 以 `W=1` 零警告编出 `np545xla-sleep-backlight_7.0.0-4_arm64.deb`（SHA-256 `f5479451…`）。
+* **实机验收（2026-12-12）**：
+  * 旧 DTB 兼容性：在升级 DTB 前先装入 `7.0.0-4`，内核日志确认 `no DT panel link; DPMS blanking inactive`，`bl_power=4/0` 正确切换 `actual_brightness=0/358` 与 PWM `0x0000/0x0166` 且保留 `brightness=358`。
+  * 新 DTB（`ufs-1ad24dcc…dtb`，含 `previous-ufs.dtb` GRUB 回退项）启动后，内核日志确认 `following DRM panel aux-ae9a000.displayport-controller for DPMS blanking`，且 `fw_devlink` 建立 `supplier:dp-aux:aux-ae9a000.displayport-controller`。
+  * 实测 Dim（`108/511`）→ DPMS Off（`panel disable: verified PWM duty 0 (saved 108)`，硬件 `0xbc44=00, 0xbc45=00`、`actual_brightness=0`）→ 关屏期间更新亮度至 `358`（硬件维持 `0x0000` 不闪屏）→ DPMS On（`panel enable: restored PWM duty 358`，硬件 `0x0166`、`actual_brightness=358`）。
+  * 实测 `bl_power=4` 跨越 DPMS Off → On 保持熄屏直至 `bl_power=0` 恢复；实测服务在 DPMS On 与 DPMS Off 两种状态下热重启（后者 `panel init: verified PWM duty 0` 自动维持熄屏并在 DPMS On 恢复）；实测 DPMS On 与 DPMS Off 下各一轮 6 秒 `rtcwake + s2idle`（`success 0→2, fail 0`），DPMS Off 唤醒后仍保持 PWM `0` 直至 DPMS On 恢复。全程兄弟节点 `red:charging`、`green:charging`、`blue:status` 未受干扰。
+
 ## 启动探测日志
 
 这台机器的键盘异常报告可在一秒内覆盖原来的内核缓冲区。日用入口将缓冲区设为 16 MiB。在三星 Debian 上安装限时记录服务并启用，下一次该入口开机时，前三分钟的驱动探测信息会保存到内存中的 `/run/np545xla-daily-probe.log`。

@@ -14,7 +14,7 @@ backlight_src=${4:-}
 release=$(cat "$obj/include/config/kernel.release")
 [[ $release == 7.0.0 ]]
 name=np545xla-sleep-backlight
-version=$release-3
+version=$release-4
 deb=${name}_${version}_arm64.deb
 # A build must never replace an existing package or manifest in place.
 exec {out_fd}<"$out"
@@ -31,10 +31,26 @@ work=$(mktemp -d)
 publish=$(mktemp -d "$out/.backlight.XXXXXXXX")
 trap 'rm -rf "$work" "$publish"' EXIT
 cp "$src/np545_sleep_backlight.c" "$work/"
+ksrc=$(realpath "$obj/source")
+extra_ccflags=""
+if [[ ! -f "$ksrc/include/drm/drm_panel.h" ]]; then
+    mkdir -p "$work/include/drm"
+    if [[ -n $backlight_src && -f $backlight_src && $backlight_src != *.c ]]; then
+        tar -xOf "$backlight_src" "linux-7.0/include/drm/drm_panel.h" > "$work/include/drm/drm_panel.h"
+    elif [[ -n $backlight_src && -f "$(dirname "$backlight_src")/include/drm/drm_panel.h" ]]; then
+        cp "$(dirname "$backlight_src")/include/drm/drm_panel.h" "$work/include/drm/drm_panel.h"
+    elif [[ -f "$repo/build/diag-cache/linux-7.0.tar.xz" ]]; then
+        tar -xOf "$repo/build/diag-cache/linux-7.0.tar.xz" "linux-7.0/include/drm/drm_panel.h" > "$work/include/drm/drm_panel.h"
+    else
+        echo "Pruned kernel source tree requires include/drm/drm_panel.h (pass linux-7.0.tar.xz as 4th arg)" >&2
+        exit 1
+    fi
+    [[ -s "$work/include/drm/drm_panel.h" ]]
+    extra_ccflags=$'ccflags-y += -I$(src)/include\n'
+fi
 ship_backlight_core=0
 if grep -Fxq 'CONFIG_BACKLIGHT_CLASS_DEVICE=m' "$obj/.config"; then
     ship_backlight_core=1
-    ksrc=$(realpath "$obj/source")
     if [[ -n $backlight_src && -f $backlight_src && $backlight_src == *.c ]]; then
         cp "$backlight_src" "$work/backlight.c"
     elif [[ -n $backlight_src && -f $backlight_src ]]; then
@@ -48,9 +64,9 @@ if grep -Fxq 'CONFIG_BACKLIGHT_CLASS_DEVICE=m' "$obj/.config"; then
         exit 1
     fi
     [[ -s "$work/backlight.c" ]]
-    printf 'obj-m := backlight.o np545_sleep_backlight.o\n' > "$work/Kbuild"
+    printf '%sobj-m := backlight.o np545_sleep_backlight.o\n' "$extra_ccflags" > "$work/Kbuild"
 elif grep -Fxq 'CONFIG_BACKLIGHT_CLASS_DEVICE=y' "$obj/.config"; then
-    printf 'obj-m := np545_sleep_backlight.o\n' > "$work/Kbuild"
+    printf '%sobj-m := np545_sleep_backlight.o\n' "$extra_ccflags" > "$work/Kbuild"
 else
     echo "Kernel config must enable CONFIG_BACKLIGHT_CLASS_DEVICE" >&2
     exit 1
@@ -62,7 +78,10 @@ ref_vermagic=$(modinfo -F vermagic "$obj/drivers/phy/qualcomm/phy-qcom-edp.ko")
 [[ -z $(modinfo -F alias "$module") ]]
 grep -aFq 'board lid handler active' "$module"
 grep -aFq 'np545_backlight' "$module"
+grep -aFq 'following DRM panel' "$module"
 nm "$module" | grep -w 'dev_attr_disarm' > /dev/null
+nm "$module" | grep -w 'drm_panel_add_follower' > /dev/null
+nm "$module" | grep -w 'drm_panel_remove_follower' > /dev/null
 if (( ship_backlight_core )); then
     bl_core=$work/backlight.ko
     [[ $(modinfo -F vermagic "$bl_core") == "$ref_vermagic" ]]
@@ -86,9 +105,10 @@ Priority: optional
 Architecture: arm64
 Depends: kmod
 Maintainer: NP545XLA Linux contributors <root@localhost>
-Description: Standard backlight control and lid/sleep blanking for Samsung NP545XLA
+Description: Standard backlight control and lid/sleep/DPMS blanking for Samsung NP545XLA
  Registers /sys/class/backlight/np545_backlight on SPMI PMIC 0-05 PWM ch4
- (0xbc00, 9-bit) and blanks the panel on lid closure and during system suspend.
+ (0xbc00, 9-bit) and blanks the panel on lid closure, DRM DPMS off, and
+ during system suspend.
 CONTROL
 # Refuse to replace an in-memory driver with a different module on disk.
 # The incoming preinst also protects upgrades from -1, whose prerm only
