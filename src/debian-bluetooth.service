@@ -1,12 +1,26 @@
 [Unit]
-Description=Load QCA6390 Bluetooth on the NP545XLA Bluetooth trial
+Description=Load QCA6390 Bluetooth stack, HID/Audio protocols, and BD_ADDR on NP545XLA
 ConditionKernelCommandLine=np545.bluetooth=1
-After=systemd-modules-load.service
+After=systemd-modules-load.service local-fs.target
+Before=bluetooth.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth ecdh_generic
 ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth cmac
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth ccm
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth ctr
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth sha256
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth bluetooth
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth rfcomm
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth hidp
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth bnep
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth uhid
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth uinput
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth hid-magicmouse
+ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth hid-logitech-hidpp
 ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth pwrseq_qcom_wcn
 ExecStart=/usr/sbin/modprobe -d /usr/lib/np545xla-bluetooth hci_uart
+ExecStart=/usr/libexec/np545xla-bluetooth/set-bdaddr
+ExecStartPost=/usr/lib/np545xla-bluetooth/set-media-wakeup
 RemainAfterExit=yes

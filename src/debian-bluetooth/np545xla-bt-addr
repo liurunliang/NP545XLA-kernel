@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Read-only NP545XLA generic Bluetooth BD_ADDR loader via Qualcomm DPP RWFS.
+
+Eliminates per-machine hardcoded `local-bd-address` in the device tree:
+  1. Checks if hci0 is already configured via Linux Bluetooth MGMT (for full
+     backward compatibility with legacy DTBs containing `local-bd-address`).
+  2. If hci0 is unconfigured and missing `public-address`, opens UFS LUN 4
+     `/dev/disk/by-partlabel/DPP` strictly O_RDONLY (with `BACKUP_DPP` and
+     optional `/etc/np545xla/bluetooth-address` fallbacks), parses the
+     Qualcomm RWFS/RWFSD directory for `type="QCOM"`, `name="BT.PROVISION"`
+     (`01 06 <6-byte big-endian BD_ADDR>`), validates the address, and
+     applies it via `MGMT_OP_SET_PUBLIC_ADDRESS` (0x0039).
+  3. Waits for hci0 asynchronous re-initialization to complete and verifies
+     `MGMT_OP_READ_INFO` reports the exact target BD_ADDR before returning,
+     preventing races with `bluetooth.service` and `/var/lib/bluetooth/`.
+
+Fails closed if no valid address source exists; never invents a random MAC.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import os
+import re
+import select
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import BinaryIO
+
+AF_BLUETOOTH = 31
+SOCK_RAW = 3
+SOCK_CLOEXEC = 0o2000000
+BTPROTO_HCI = 1
+HCI_DEV_NONE = 0xFFFF
+HCI_CHANNEL_CONTROL = 3
+
+MGMT_OP_READ_INDEX_LIST = 0x0003
+MGMT_OP_READ_INFO = 0x0004
+MGMT_OP_READ_UNCONF_INDEX_LIST = 0x0036
+MGMT_OP_READ_CONFIG_INFO = 0x0037
+MGMT_OP_SET_PUBLIC_ADDRESS = 0x0039
+
+MGMT_EV_CMD_COMPLETE = 0x0001
+MGMT_EV_CMD_STATUS = 0x0002
+
+MGMT_OPTION_PUBLIC_ADDRESS = 0x00000002
+
+QCA_PLACEHOLDER_BE = bytes.fromhex("000000005AAD")
+QCA_PLACEHOLDER_REVERSED_BE = bytes.fromhex("AD5A00000000")
+
+DEFAULT_DPP_CANDIDATES = (
+    Path("/dev/disk/by-partlabel/DPP"),
+    Path("/dev/disk/by-partlabel/BACKUP_DPP"),
+)
+DEFAULT_ADDRESS_FILE = Path("/etc/np545xla/bluetooth-address")
+BOARD_COMPAT_PATH = Path("/sys/firmware/devicetree/base/compatible")
+
+
+class DppParseError(ValueError):
+    """Raised when a DPP image is missing or does not contain a valid BT.PROVISION."""
+
+
+class MgmtError(RuntimeError):
+    """Raised when Linux Bluetooth MGMT socket operations fail."""
+
+
+def format_bdaddr_be(raw_be: bytes) -> str:
+    if len(raw_be) != 6:
+        raise ValueError(f"BD_ADDR must be 6 bytes, got {len(raw_be)}")
+    return ":".join(f"{b:02X}" for b in raw_be)
+
+
+def validate_bdaddr_be(raw_be: bytes) -> bytes:
+    """Validate a 6-byte big-endian Bluetooth public address (fail-closed)."""
+    if len(raw_be) != 6:
+        raise DppParseError(f"invalid BD_ADDR length {len(raw_be)}")
+    if raw_be == b"\x00" * 6:
+        raise DppParseError("BD_ADDR is all zeros")
+    if raw_be == b"\xff" * 6:
+        raise DppParseError("BD_ADDR is broadcast FF:FF:FF:FF:FF:FF")
+    if raw_be[0] & 0x01:
+        raise DppParseError(f"BD_ADDR is multicast: {format_bdaddr_be(raw_be)}")
+    if raw_be in (QCA_PLACEHOLDER_BE, QCA_PLACEHOLDER_REVERSED_BE):
+        raise DppParseError(f"BD_ADDR is Qualcomm placeholder: {format_bdaddr_be(raw_be)}")
+    return raw_be
+
+
+def parse_address_text(text: str) -> bytes:
+    """Parse a colon-separated hex address string into 6 big-endian bytes."""
+    s = text.strip().upper()
+    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", s):
+        raise DppParseError(f"invalid address text format: {s!r}")
+    return validate_bdaddr_be(bytes.fromhex(s.replace(":", "")))
+
+
+def _read_exact(fh: BinaryIO, offset: int, size: int) -> bytes:
+    fh.seek(offset)
+    buf = fh.read(size)
+    if len(buf) != size:
+        raise DppParseError(f"short read at 0x{offset:x}: wanted {size}, got {len(buf)}")
+    return buf
+
+
+def _decode_utf16_z(raw: bytes) -> str:
+    if len(raw) % 2 != 0:
+        raise DppParseError("unaligned UTF-16LE field")
+    text = raw.decode("utf-16le", errors="ignore")
+    return text.split("\x00", 1)[0]
+
+
+def parse_dpp_bt_address_stream(fh: BinaryIO) -> bytes:
+    """Parse QCOM / BT.PROVISION from a read-only Qualcomm RWFS DPP stream.
+
+    Returns 6-byte big-endian BD_ADDR after strict bounds and TLV checks.
+    """
+    hdr = _read_exact(fh, 0, 68)
+    magic, _rev, hdr_size, _hdr_field3, _blk_sz, _hdr_field5, hdr_data_off, _dir_sz, part_sz = (
+        struct.unpack_from("<4sIIIIIIII", hdr, 0)
+    )
+    if magic != b"RWFS":
+        raise DppParseError(f"unexpected DPP magic {magic!r} (expected b'RWFS')")
+    if hdr_size < 36 or hdr_size > 4096:
+        raise DppParseError(f"implausible RWFS header size {hdr_size}")
+
+    dhdr = _read_exact(fh, hdr_size, 68)
+    dmagic, dh_size, entries_off, entries_sz, num_entries, data_off, data_sz = struct.unpack_from(
+        "<4sIIIIII", dhdr, 0
+    )
+    if dmagic != b"RWFS":
+        raise DppParseError(f"unexpected RWFSD magic {dmagic!r}")
+    if dh_size < 32 or entries_off < hdr_size + dh_size:
+        raise DppParseError(f"invalid directory header (dh_size={dh_size}, entries_off=0x{entries_off:x})")
+    if num_entries == 0 or num_entries > 4096:
+        raise DppParseError(f"invalid directory entry count {num_entries}")
+    if entries_sz == 0 or entries_sz % num_entries != 0:
+        raise DppParseError(f"entries_sz={entries_sz} not divisible by num_entries={num_entries}")
+    stride = entries_sz // num_entries
+    if stride < 212 or stride > 4096:
+        raise DppParseError(f"unexpected DPP entry stride {stride}")
+    if data_off != hdr_data_off or entries_off + entries_sz > data_off:
+        raise DppParseError(
+            f"inconsistent data_off (hdr=0x{hdr_data_off:x}, dir=0x{data_off:x}, entries_end=0x{entries_off + entries_sz:x})"
+        )
+    if part_sz and data_off + data_sz > part_sz:
+        raise DppParseError(f"data region 0x{data_off + data_sz:x} exceeds partition size 0x{part_sz:x}")
+
+    dir_bytes = _read_exact(fh, entries_off, entries_sz)
+    for idx in range(num_entries):
+        ent = dir_bytes[idx * stride : (idx + 1) * stride]
+        name = _decode_utf16_z(ent[0:98])
+        etype = _decode_utf16_z(ent[98:196])
+        alloc_sz, used_sz, valid, rel_off = struct.unpack_from("<4I", ent, 196)
+        if etype != "QCOM" or name != "BT.PROVISION":
+            continue
+        if valid != 1:
+            raise DppParseError(f"QCOM/BT.PROVISION entry is not valid (valid={valid})")
+        if used_sz != 8 or used_sz > alloc_sz:
+            raise DppParseError(f"QCOM/BT.PROVISION unexpected size used={used_sz} alloc={alloc_sz}")
+        if rel_off + used_sz > data_sz:
+            raise DppParseError(f"QCOM/BT.PROVISION offset 0x{rel_off:x} out of bounds")
+        payload = _read_exact(fh, data_off + rel_off, used_sz)
+        if payload[0] != 0x01 or payload[1] != 0x06:
+            raise DppParseError(f"QCOM/BT.PROVISION unexpected TLV header {payload[:2].hex()}")
+        return validate_bdaddr_be(payload[2:8])
+
+    raise DppParseError("QCOM/BT.PROVISION entry not found in DPP directory")
+
+
+def parse_dpp_bt_address_file(path: Path) -> bytes:
+    """Open a DPP file or block device strictly O_RDONLY and extract BT BD_ADDR."""
+    fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        with os.fdopen(fd, "rb", buffering=0) as fh:
+            return parse_dpp_bt_address_stream(fh)
+    except Exception:
+        raise
+
+
+def find_dpp_block_fallback(partname: str) -> Path | None:
+    """Locate a GPT partition by PARTNAME via sysfs if udev by-partlabel isn't ready."""
+    sys_block = Path("/sys/class/block")
+    if not sys_block.is_dir():
+        return None
+    for entry in sorted(sys_block.iterdir()):
+        uevent = entry / "uevent"
+        try:
+            txt = uevent.read_text(errors="ignore")
+        except OSError:
+            continue
+        if f"PARTNAME={partname}\n" in txt:
+            dev = Path("/dev") / entry.name
+            if dev.exists():
+                return dev
+    return None
+
+
+def resolve_bdaddr_be(
+    *,
+    dpp_files: list[Path] | None = None,
+    address_file: Path | None = DEFAULT_ADDRESS_FILE,
+    wait_dpp_sec: float = 0.0,
+) -> tuple[bytes, str]:
+    """Resolve BD_ADDR from DPP partitions (read-only) or fallback address file."""
+    errors: list[str] = []
+    deadline = time.monotonic() + max(0.0, wait_dpp_sec)
+
+    candidates = list(dpp_files) if dpp_files is not None else list(DEFAULT_DPP_CANDIDATES)
+    while True:
+        tried_any_dpp = False
+        expanded: list[Path] = list(candidates)
+        if dpp_files is None:
+            for pname in ("DPP", "BACKUP_DPP"):
+                fb = find_dpp_block_fallback(pname)
+                if fb is not None and fb not in expanded:
+                    expanded.append(fb)
+        for path in expanded:
+            if not path.exists():
+                continue
+            tried_any_dpp = True
+            try:
+                raw = parse_dpp_bt_address_file(path)
+                return raw, f"dpp:{path}"
+            except (OSError, DppParseError) as exc:
+                errors.append(f"{path}: {exc}")
+        if tried_any_dpp or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+
+    if address_file is not None and address_file.is_file():
+        try:
+            raw = parse_address_text(address_file.read_text(encoding="utf-8"))
+            return raw, f"file:{address_file}"
+        except (OSError, DppParseError) as exc:
+            errors.append(f"{address_file}: {exc}")
+
+    detail = "; ".join(errors) if errors else "no DPP partition or fallback address file present"
+    raise DppParseError(f"failed to resolve Bluetooth BD_ADDR ({detail})")
+
+
+class _SockAddrHci(ctypes.Structure):
+    _fields_ = [
+        ("hci_family", ctypes.c_uint16),
+        ("hci_dev", ctypes.c_uint16),
+        ("hci_channel", ctypes.c_uint16),
+    ]
+
+
+class BluetoothMgmtClient:
+    """Minimal Linux Bluetooth MGMT control-channel client via libc ctypes."""
+
+    def __init__(self) -> None:
+        self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self._libc.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self._libc.socket.restype = ctypes.c_int
+        self._libc.bind.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        self._libc.bind.restype = ctypes.c_int
+
+        fd = self._libc.socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise MgmtError(f"socket(AF_BLUETOOTH, BTPROTO_HCI) failed: {os.strerror(err)}")
+        addr = _SockAddrHci(AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+        rc = self._libc.bind(fd, ctypes.byref(addr), ctypes.sizeof(addr))
+        if rc != 0:
+            err = ctypes.get_errno()
+            os.close(fd)
+            raise MgmtError(f"bind(HCI_CHANNEL_CONTROL) failed: {os.strerror(err)}")
+        self.fd = fd
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "BluetoothMgmtClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def cmd(self, opcode: int, index: int, payload: bytes = b"", timeout: float = 5.0) -> tuple[int, bytes]:
+        pkt = struct.pack("<HHH", opcode, index, len(payload)) + payload
+        written = os.write(self.fd, pkt)
+        if written != len(pkt):
+            raise MgmtError(f"short MGMT write ({written}/{len(pkt)})")
+
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise MgmtError(f"MGMT opcode 0x{opcode:04x} timed out")
+            rlist, _, _ = select.select([self.fd], [], [], rem)
+            if not rlist:
+                continue
+            try:
+                raw = os.read(self.fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise MgmtError(f"MGMT read failed: {exc}") from exc
+            if len(raw) < 6:
+                continue
+            ev_code, ev_idx, ev_len = struct.unpack_from("<HHH", raw, 0)
+            ev_data = raw[6 : 6 + ev_len]
+            if ev_code == MGMT_EV_CMD_COMPLETE and len(ev_data) >= 3:
+                cmd_op, status = struct.unpack_from("<HB", ev_data, 0)
+                if cmd_op == opcode and ev_idx == index:
+                    return status, ev_data[3:]
+            elif ev_code == MGMT_EV_CMD_STATUS and len(ev_data) >= 3:
+                cmd_op, status = struct.unpack_from("<HB", ev_data, 0)
+                if cmd_op == opcode and ev_idx == index:
+                    return status, b""
+
+    def read_index_list(self, opcode: int) -> list[int]:
+        status, data = self.cmd(opcode, HCI_DEV_NONE)
+        if status != 0 or len(data) < 2:
+            raise MgmtError(f"MGMT 0x{opcode:04x} failed with status 0x{status:02x}")
+        count = struct.unpack_from("<H", data, 0)[0]
+        if len(data) < 2 + count * 2:
+            raise MgmtError(f"MGMT 0x{opcode:04x} truncated index list")
+        return list(struct.unpack_from(f"<{count}H", data, 2))
+
+    def read_info_bdaddr_be(self, index: int) -> bytes:
+        status, data = self.cmd(MGMT_OP_READ_INFO, index)
+        if status != 0 or len(data) < 17:
+            raise MgmtError(f"MGMT_OP_READ_INFO(hci{index}) failed: status=0x{status:02x}")
+        bdaddr_le = data[0:6]
+        return bdaddr_le[::-1]
+
+    def read_config_info(self, index: int) -> tuple[int, int, int]:
+        status, data = self.cmd(MGMT_OP_READ_CONFIG_INFO, index)
+        if status != 0 or len(data) < 10:
+            raise MgmtError(f"MGMT_OP_READ_CONFIG_INFO(hci{index}) failed: status=0x{status:02x}")
+        return struct.unpack_from("<HII", data, 0)
+
+    def set_public_address(self, index: int, bdaddr_be: bytes) -> None:
+        bdaddr_le = bdaddr_be[::-1]
+        status, _data = self.cmd(MGMT_OP_SET_PUBLIC_ADDRESS, index, bdaddr_le)
+        if status != 0:
+            raise MgmtError(
+                f"MGMT_OP_SET_PUBLIC_ADDRESS(hci{index}, {format_bdaddr_be(bdaddr_be)}) failed: status=0x{status:02x}"
+            )
+
+
+def check_board_compatible() -> None:
+    try:
+        compat = BOARD_COMPAT_PATH.read_bytes().split(b"\x00")
+    except OSError as exc:
+        raise RuntimeError(f"cannot read {BOARD_COMPAT_PATH}: {exc}") from exc
+    if b"samsung,np545xla" not in compat:
+        raise RuntimeError("refusing to run on non-NP545XLA hardware")
+
+
+def configure_live_controller(
+    *,
+    index: int,
+    dpp_files: list[Path] | None,
+    address_file: Path | None,
+    wait_hci_sec: float,
+    wait_ready_sec: float,
+    wait_dpp_sec: float,
+    check_only: bool,
+) -> int:
+    with BluetoothMgmtClient() as mgmt:
+        deadline = time.monotonic() + max(0.5, wait_hci_sec)
+        state: str | None = None
+        while True:
+            configured = mgmt.read_index_list(MGMT_OP_READ_INDEX_LIST)
+            if index in configured:
+                state = "configured"
+                break
+            unconf = mgmt.read_index_list(MGMT_OP_READ_UNCONF_INDEX_LIST)
+            if index in unconf:
+                state = "unconfigured"
+                break
+            if time.monotonic() >= deadline:
+                raise MgmtError(f"timed out waiting for hci{index} to appear")
+            time.sleep(0.2)
+
+        if state == "configured":
+            cur_be = mgmt.read_info_bdaddr_be(index)
+            validate_bdaddr_be(cur_be)
+            print(
+                f"NP545XLA Bluetooth: hci{index} already configured with {format_bdaddr_be(cur_be)} (no change)"
+            )
+            return 0
+
+        _mfr, supported_opts, missing_opts = mgmt.read_config_info(index)
+        if not (missing_opts & MGMT_OPTION_PUBLIC_ADDRESS):
+            raise MgmtError(
+                f"hci{index} is unconfigured but public-address is not missing "
+                f"(supported=0x{supported_opts:x}, missing=0x{missing_opts:x})"
+            )
+        if not (supported_opts & MGMT_OPTION_PUBLIC_ADDRESS):
+            raise MgmtError(
+                f"hci{index} does not support Set Public Address (supported=0x{supported_opts:x})"
+            )
+
+        target_be, source = resolve_bdaddr_be(
+            dpp_files=dpp_files,
+            address_file=address_file,
+            wait_dpp_sec=wait_dpp_sec,
+        )
+        if check_only:
+            print(
+                f"NP545XLA Bluetooth: dry-run hci{index} needs public-address; "
+                f"resolved {format_bdaddr_be(target_be)} from {source}"
+            )
+            return 0
+
+        mgmt.set_public_address(index, target_be)
+
+        ready_deadline = time.monotonic() + max(1.0, wait_ready_sec)
+        while True:
+            configured = mgmt.read_index_list(MGMT_OP_READ_INDEX_LIST)
+            if index in configured:
+                cur_be = mgmt.read_info_bdaddr_be(index)
+                _mfr2, _sup2, miss2 = mgmt.read_config_info(index)
+                if cur_be == target_be and miss2 == 0:
+                    print(
+                        f"NP545XLA Bluetooth: hci{index} configured {format_bdaddr_be(cur_be)} from {source}"
+                    )
+                    return 0
+            if time.monotonic() >= ready_deadline:
+                raise MgmtError(
+                    f"timed out waiting for hci{index} to become configured with {format_bdaddr_be(target_be)}"
+                )
+            time.sleep(0.2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--index", type=int, default=0, help="HCI controller index (default: 0)")
+    p.add_argument(
+        "--dpp-file",
+        type=Path,
+        action="append",
+        dest="dpp_files",
+        help="Read-only DPP image/partition path (may be repeated; overrides defaults)",
+    )
+    p.add_argument(
+        "--address-file",
+        type=Path,
+        default=DEFAULT_ADDRESS_FILE,
+        help="Optional fallback plain-text BD_ADDR file",
+    )
+    p.add_argument("--no-address-file", action="store_true", help="Disable fallback plain-text address file")
+    p.add_argument("--wait-hci", type=float, default=15.0, help="Seconds to wait for hci0 registration")
+    p.add_argument("--wait-dpp", type=float, default=5.0, help="Seconds to wait for DPP device node")
+    p.add_argument("--wait-ready", type=float, default=15.0, help="Seconds to wait after Set Public Address")
+    p.add_argument("--print-only", action="store_true", help="Parse and print BD_ADDR without touching MGMT")
+    p.add_argument("--check-only", action="store_true", help="Inspect MGMT and DPP without setting address")
+    p.add_argument("--force-board", action="store_true", help="Skip /sys/firmware/devicetree compatible check")
+    args = p.parse_args(argv)
+
+    address_file = None if args.no_address_file else args.address_file
+
+    try:
+        if args.print_only:
+            raw_be, source = resolve_bdaddr_be(
+                dpp_files=args.dpp_files,
+                address_file=address_file,
+                wait_dpp_sec=0.0,
+            )
+            print(f"{format_bdaddr_be(raw_be)} ({source})")
+            return 0
+
+        if not args.force_board:
+            check_board_compatible()
+        if os.geteuid() != 0:
+            raise PermissionError("must run as root to configure Bluetooth MGMT public address")
+
+        return configure_live_controller(
+            index=args.index,
+            dpp_files=args.dpp_files,
+            address_file=address_file,
+            wait_hci_sec=args.wait_hci,
+            wait_ready_sec=args.wait_ready,
+            wait_dpp_sec=args.wait_dpp,
+            check_only=args.check_only,
+        )
+    except Exception as exc:
+        print(f"NP545XLA Bluetooth address loader error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

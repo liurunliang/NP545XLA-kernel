@@ -1,6 +1,6 @@
 # Debian U 盘上的 QCA6390 蓝牙测试项
 
-2026-11-09 最新结果：蓝牙与摄像头已合入默认 Latest，实际待机 40.092 秒后恢复及普通默认启动通过；旧 Latest 保留作回退。见[综合日用验收](debian-latest-media.md)。独立蓝牙冷启动、有效 ROM 0x0200 和同一 QMR 连续两轮发现的先前验收见[蓝牙定位记录](debian-bluetooth-reverse.md#自动修复冷启动及连续发现验收2026-11-09)。以下保留各阶段配置和结果。
+2026-12-16 最新结果：已完成**完整日用蓝牙体验与通用 DPP 地址自动化**实机验收（`np545xla-bluetooth 7.0.0-4` + `np545xla-audio 7.0.0-2` + 通用无硬编码地址 UFS DTB），涵盖 BLE/经典双模键鼠、PipeWire A2DP / HFP 16 kHz `mSBC` / AVRCP 蓝牙耳机音频、三设备并发跨 `s2idle` 自动恢复与跨重启配对持久化，见文末[完整日用蓝牙栈、DPP 通用地址加载与外设实机验收（2026-12-16）](#完整日用蓝牙栈dpp-通用地址加载与外设实机验收2026-12-16)。此前 2026-11-09 蓝牙与摄像头合入默认 Latest 的验收见[综合日用验收](debian-latest-media.md)，独立蓝牙冷启动与逆向定位见[蓝牙定位记录](debian-bluetooth-reverse.md#自动修复冷启动及连续发现验收2026-11-09)。以下保留各阶段配置和历史记录。
 
 三星从 GRUB 的 **Debian 13 - QCA6390 Bluetooth test (Samsung)** 进入独立测试项。默认入口为 **Debian 13 - Latest (Samsung)**。蓝牙测试项和新 Latest 共用已验收的 7.0.0 Image，包含 GPIO170 控制权修复及合盖修复；旧镜像仍用于 Previous Latest。两者共用 USB 根分区和原 GPIO101 服务。测试项的设备树包含本机可信蓝牙地址，`np545.bluetooth=1` 才会加载私有模块目录里的原版上游蓝牙驱动。测试时从 Debian 的 BlueZ 软件包单独解包工具。
 
@@ -288,3 +288,64 @@ Windows 可正常通信和扫描，没有使本轮 Linux 低速握手恢复。�
 ## GENI 控制器流控对照（2026-11-09）
 
 [上游修复与真机结果](debian-bluetooth-reverse.md#geni-上游流控修复对照2026-11-09)：当前内核缺少 RTS 自动流控修复及 AUTOCTS 提案；临时对照确认了预期的驱动行为变化，仍未获得有效版本。本次启动在换绑前 CTS 已未就绪，组合组等待超过取证窗口，五组对照未全部完成，不能据此排除控制器或本机配置问题。临时模块已卸载，内置驱动和默认 Latest 已实际恢复，Wi-Fi 与续充服务复核正常。
+
+---
+
+## 完整日用蓝牙栈、DPP 通用地址加载与外设实机验收（2026-12-16）
+
+基于内置 UFS 独立 Debian 13 ARM64 环境（`Linux 7.0.0`，零内核 `Image` 重编，沿用已验收 `Image-1e11af108e4c40edf1f485200995917da83dfbdc8954ca0bddd6159732f260ab`），本轮补齐了此前 `7.0.0-1` 仅支持基础发现时的协议/外设能力缺口，并将写死在单机 DTB 中的 `local-bd-address` 替换为通用的只读 DPP 地址自动加载方案。
+
+### 1. 架构与交付包（`np545xla-bluetooth 7.0.0-4` + `np545xla-audio 7.0.0-2`）
+
+- **完整 16 模块私栈（[build-bluetooth-drivers.sh](../src/build-bluetooth-drivers.sh)）**：
+  - 统一外挂编译同一套 Bluetooth 核心与传输模块，保证 `struct hci_dev` 布局与 `Module.symvers` 一致：`bluetooth.ko`（开启 `CONFIG_BT_LE` / ISO、`CONFIG_BT_LE_L2CAP_ECRED` `enable_ecred=Y`、`CONFIG_BT_DEBUGFS`、`CONFIG_BT_MSFTEXT`、`CONFIG_BT_AOSPEXT`）、`rfcomm.ko`（含 TTY）、`hidp.ko`、`bnep.ko`、`btqca.ko`、`btbcm.ko`、`hci_uart.ko`（新增默认开启参数 `qca6390_wbs=Y`，为 QCA6390 启用 `HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED` 宽带语音 `mSBC`）；
+  - 补齐外设输入与 HID 模块：`uhid.ko`（`/dev/uhid`，供 BLE HoG 键鼠与 BlueZ 用户态 HID 使用）、`uinput.ko`（`/dev/uinput`，供 AVRCP 媒体控制按键使用）、`hid-magicmouse.ko`、`hid-logitech-hidpp.ko`，以及配套 `pwrseq_qcom_wcn`、`rfkill`、`ecdh_generic`/`ecc`/`cmac`/`aes`/`ccm`/`ctr`/`sha256` 模块。
+- **修补版 BlueZ 5.82 `bluetoothd`（[build-bluez-bluetoothd.sh](../src/build-bluez-bluetoothd.sh) + [10-np545xla-bluetooth.conf](../src/debian-bluetooth/10-np545xla-bluetooth.conf)）**：
+  - 实机并发测试（已配对经典键盘回连同时打开 KDE「添加蓝牙设备」主动扫描）捕获到 Debian 13 原版 BlueZ `5.82-1.1` `profiles/input/device.c` 的上游 Use-After-Free 崩溃（`SIGSEGV`）：`struct input_device` 仅保存指向 `device->tmp_records` 的裸指针 `idev->rec`，扫描刷新 `tmp_records` 后 `btd_device_get_record()` 返回 `NULL`，`input_device_update_rec()` 直接返回却保留悬空指针，随后 `extract_hid_record()` → `sdp_get_string_attr()` → `sdp_data_get()` 解引用已释放堆内存崩溃。
+  - 修复方案基于经 SHA-256 校验的 `bluez 5.82-1.1` 源码与官方补丁，在临时隔离 sysroot 中构建 `/usr/lib/np545xla-bluetooth/bluetoothd`，将 `idev->rec` 改为 `sdp_copy_record()` / `sdp_record_free()` 独立深拷贝持有，通过 systemd drop-in 接管运行，保持 Debian 原包 `/usr/libexec/bluetooth/bluetoothd` 零改动（`dpkg -V bluez` 仅含 `/etc/bluetooth/main.conf` 变更）。
+  - `/etc/bluetooth/main.conf`（参考模板 [np545xla-bluez-main.conf](../src/debian-bluetooth/np545xla-bluez-main.conf)）设置 `Experimental = false`：BlueZ 5.82 的 `batt-profile`（`org.bluez.Battery1`）默认已非实验特性，无需开启 `Experimental = true`，从而彻底消除扫描期 `bap_probe() BAP requires ISO Socket` 报错与重启时的 `Failed to set privacy: Rejected (0x0b)`。
+- **PipeWire / LightDM / 内置声卡共存修复**：
+  - [52-np545xla-bluetooth.conf](../src/debian-bluetooth/52-np545xla-bluetooth.conf)：配置 WirePlumber BlueZ5 规则（`native` HFP/HSP 后端、`bluez5.enable-msbc = true`、`bluez5.enable-sbc-xq = true`、`bluez5.enable-hw-volume = true`）；
+  - [10-np545xla-no-greeter-audio.conf](../src/debian-bluetooth/10-np545xla-no-greeter-audio.conf)（`ConditionUser=!lightdm`）：阻止 LightDM 登录界面用户（`uid=lightdm`）启动独立的 `pipewire`/`wireplumber` 抢占 BlueZ A2DP 端点或与登录桌面会话竞争 QDSP6 声卡；
+  - `np545xla-audio 7.0.0-2`（[HiFi-NP545XLA.conf](../src/debian-audio/ucm2/HiFi-NP545XLA.conf)）：在 `SectionVerb` `EnableSequence` 显式清零非归属 `AIF1_CAP`/`AIF2_CAP`/`AIF3_CAP` `SLIM TX*` 混音器与 `SLIM RX4..7 MUX`，避免历史 `/var/lib/alsa/asound.state` 恢复造成 `SLIMBUS_1_TX`（`AFE port 0x4003`）通道冲突 `ADSP_EALREADY (0x9)` 而丢失内置声卡 `HiFi` Profile（当系统只剩单个蓝牙输出设备时，KDE Plasma 6 `DeviceListItem.qml` 会回退显示端口名 `Headphone`；恢复内置声卡 `HiFi` 与蓝牙 A2DP 共存后，KDE 音频弹窗正常以完整设备名列出双输出设备并可自由切换）。
+
+### 2. 通用 UFS DTB 与只读 DPP 地址自动加载
+
+- **剥离单机 `local-bd-address`（[patch-bluetooth-generic-dtb.py](../src/patch-bluetooth-generic-dtb.py)、[test-bluetooth-generic-dtb.py](../src/test-bluetooth-generic-dtb.py)）**：
+  - 从 `/soc@0/geniqup@cc0000/serial@c8c000/bluetooth` 移除单机 `local-bd-address` 属性并通过 `dtc -s` 往返隔离校验，生成通用 UFS DTB `ufs-ff5b61a7a081ec14fe0b008c2a1875f6acd6913e745c91811f1cf8ca164888a8.dtb` 与 UFS ESP `BOOTAA64.EFI`（SHA-256 `8e40e589f174402b5a15f313675a459e4a3e00306eec5ff3ccffec2cb1cbb6a1`）；原单机 DTB 保留为 `/boot/previous-ufs.dtb`，原 EFI 备份为 `BOOTAA64.EFI.pre-bt-generic-e9ba0c69281ab17f`。
+- **只读高通 DPP `BT.PROVISION` 解析器（[np545xla-bt-addr](../src/debian-bluetooth/np545xla-bt-addr)、[test-bluetooth-addr.py](../src/test-bluetooth-addr.py)）**：
+  - 在 `np545-bluetooth.service`（严格 `Before=bluetooth.service`）加载 `hci_uart` 后运行 `/usr/libexec/np545xla-bluetooth/set-bdaddr`；
+  - 仅以只读方式打开 UFS LUN 4 `DPP`（`/dev/disk/by-partlabel/DPP` → `/dev/sde1`，内核强制 `ro=1`；按序回退 `BACKUP_DPP` → `/etc/bluetooth/np545xla-bdaddr`），解析高通 `RWFS`/`RWFSD` 目录中的 `type="QCOM"`、`name="BT.PROVISION"` 记录（`01 06 <6 字节大端 BD_ADDR>`）；
+  - 检测到 `hci0` 处于 QCA6390 通用占位地址 `00:00:00:00:5A:AD`（`UNCONFIGURED`）时，通过标准内核 Management Socket `MGMT_OP_SET_PUBLIC_ADDRESS` 写入本机出厂地址并等待 `hci0` 完成重配置，不再向任何通用设备树或源码硬编码单机 MAC 地址。
+
+### 3. 制品摘要与 2026-12-16 真机验收结果
+
+| 制品 | SHA-256 | 说明 |
+| --- | --- | --- |
+| `np545xla-bluetooth_7.0.0-4_arm64.deb` | `2eb5caecc7f04922fd8824c95daeeabd3d1f5b79cbfbe747dcfff8a2c84a547d` | 16 个隔离蓝牙/HID 模块、修补版 `bluetoothd`、`set-bdaddr`、WirePlumber/systemd 规则与 [probe-bluetooth.sh](../src/probe-bluetooth.sh) |
+| `np545xla-audio_7.0.0-2_arm64.deb` | `17bc302c72df29a86be46ec4cfcc15d661fea2d52af231832d0997d4e3d5eb8c` | 含 `HiFi-NP545XLA.conf` 独立 SLIMbus 通道隔离修复 |
+| 通用 UFS DTB（无 `local-bd-address`） | `ff5b61a7a081ec14fe0b008c2a1875f6acd6913e745c91811f1cf8ca164888a8` | 独立 UFS ESP `/boot/ufs-ff5b61a7….dtb`（保留 `/boot/previous-ufs.dtb`） |
+| 通用 UFS `BOOTAA64.EFI` | `8e40e589f174402b5a15f313675a459e4a3e00306eec5ff3ccffec2cb1cbb6a1` | 已部署至 UFS LUN 0 ESP（保留 `BOOTAA64.EFI.pre-bt-generic-e9ba0c69281ab17f`） |
+
+在桌面运行启动（`Boot ID: 3f66c5de-715c-4f4b-a504-2f7e710e58c2`）与跨重启持久化验收启动（`Boot ID: 1087e398-23b9-4f15-9e5b-ae1629625a58`）上逐项实测通过：
+
+- **通用 DTB + DPP 地址自动化**：`DTB local-bd-address: ABSENT (generic DTB)`，`set-bdaddr` 从只读 `/dev/disk/by-partlabel/DPP`（`ro=1`）读取并配置本机出厂地址，`bluetoothctl power off/on` 后地址与 `wide-band-speech` 保持不变。
+- **三外设并发与扫描稳定性**：经典 BR/EDR 键盘（`Logitech Keyboard K380`）、BLE HoG 鼠标（`Xiaomi Mi DMMS2`，通过 `/dev/uhid`，UPower `Battery1` 正常上报电量 `66%`）与蓝牙耳机（`Apple AirPods Max`）三台设备同时在线；在键鼠已连接状态下反复打开 KDE 配对向导执行主动扫描并完成耳机配对，`/usr/lib/np545xla-bluetooth/bluetoothd` 全程同一 `MainPID` 零崩溃、零报错。
+- **PipeWire 蓝牙音频（A2DP / HFP 16 kHz `mSBC` / AVRCP）**：
+  - A2DP 立体声播放（`a2dp-sink`）经 Firefox 实机出声清晰，并与内置声卡 `HiFi` 在 KDE 音量设备列表中正常并列显示与切换；
+  - AVRCP（`/dev/uinput`）耳机物理旋钮暂停/播放控制及硬件音量同步实机有效；
+  - HFP 宽带语音（`headset-head-unit`，16 kHz `mSBC`）经 QCA6390 HCI UART 原生 eSCO 通道打通：`sco_mtu=240`，实测 `sco_tx=+684`、`sco_rx=+687`、`err_rx=0`、`err_tx=0`，`pw-record` 采集 2.92 秒（`46734` 帧 @ 16 kHz mono s16）实测有效麦克风波形（`peak=1023, rms=78.43`）。
+- **跨 `s2idle` 自动恢复**：三设备在线状态下完成 8 秒 `s2idle`（累计 `suspend_stats: success=5, fail=0`），唤醒后 `bluetoothd` 与 QCA6390 IBS 计数正常，耳机（~4–7 s）与 BLE 鼠标（~5 s）自动回连，PipeWire 自动将 Firefox 播放流从 `Dummy Output` 切回耳机并继续出声。
+- **跨重启配对持久化与全子系统无回归（`1087e398-23b9-4f15-9e5b-ae1629625a58`）**：
+  - 重启后 `np545-bluetooth.service` 先于 `bluetooth.service` 完成 DPP 地址加载，`/usr/lib/np545xla-bluetooth/bluetoothd` 启动日志零报错；
+  - 三台已配对设备全部保持 `Paired/Bonded/Trusted=yes` 并自动载入内核 `device_list` / `white_list`；
+  - `ps -u lightdm` 无任何 `pipewire`/`wireplumber` 进程，`dmesg` 中 `q6afe` 报错计数为 `0`，`hw:0,3` 直接录音通过；
+  - UFS `UFS_LUN_COUNT=6, RO_VIOLATIONS=0`（LUN 1–5 全部 `ro=1`），内置音频（`remoteproc0=running`、`card 0`）、Wi-Fi（`wlp1s0`）、摄像头（`/dev/video0`）、MicroSD（`8804000.mmc`）、背光（`np545_backlight`）与电池/USB-C 充电状态均正常。
+
+### 4. 已知边界与限制
+
+- **蓝牙唤醒整机（`s2idle` wake）仍按设计关闭**：`c8c000.serial/power/wakeup = disabled`（保留运行时 RX 唤醒），避免空闲蓝牙广播误唤醒休眠整机。
+- **A2DP 编解码范围**：Debian 13 `trixie/main` 的 `libspa-0.2-bluetooth` 因许可原因未内置 FDK-AAC 插件，已注册 `LDAC`、`aptX HD`、`aptX`、`Opus`、`FastStream`、`SBC-XQ` 与 `SBC` 端点（不支持 SBC-XQ 的 AAC 耳机默认走标准 `SBC`）。
+- **LE Audio / BAP**：在 `Experimental = false` 下保持关闭，以避免非 ISO 场景下的 `bap` 探测报错。
+
+本地原始构建产物与探针日志保存在 Git 忽略目录 `output/bluetooth-daily-20261215/`，不包含在仓库提交中。

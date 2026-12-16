@@ -740,14 +740,14 @@ install -Dm644 "$here/debian-audio/wireplumber/51-np545xla-audio.conf" \
 mkdir -p "$pkg/DEBIAN"
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: np545xla-audio
-Version: ${release}-1
+Version: ${release}-2
 Architecture: arm64
 Depends: kmod, alsa-utils, alsa-ucm-conf
 Maintainer: NP545XLA Linux contributors <root@localhost>
 Description: Isolated ADSP, Slimbus, WCD934x, SoundWire, UCM2, and QDSP6 audio stack for NP545XLA
 EOF
 
-deb="$out/np545xla-audio_${release}-1_arm64.deb"
+deb="$out/np545xla-audio_${release}-2_arm64.deb"
 dpkg-deb --root-owner-group --build "$pkg" "$work/audio.deb"
 install -m 0644 "$work/audio.deb" "$deb"
 sha256sum "$deb" > "$deb.sha256"
