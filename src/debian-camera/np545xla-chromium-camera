@@ -1,0 +1,3 @@
+# Enable PipeWire WebRTC camera capture and Wayland screen sharing in Chromium
+# on NP545XLA so video calls trigger on-demand GPIO166 power-up seamlessly.
+export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --enable-features=WebRtcPipeWireCamera,WebRtcPipeWireCapturer"

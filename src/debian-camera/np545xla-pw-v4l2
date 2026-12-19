@@ -1,0 +1,40 @@
+#!/bin/sh
+# Run V4L2 applications against PipeWire on ARM64 Debian 13 (NP545XLA),
+# preloading libnp545_pw_v4l2_fix.so ahead of libpw-v4l2.so to avoid the
+# upstream ARM64 pthread_once -> pw_init -> open64("/proc/cpuinfo") deadlock.
+set -e
+
+while getopts 'hr:v' param; do
+	case "$param" in
+		r)
+			PIPEWIRE_REMOTE="$OPTARG"
+			export PIPEWIRE_REMOTE
+			;;
+		v)
+			if [ -z "${PIPEWIRE_DEBUG:-}" ]; then
+				PIPEWIRE_DEBUG=3
+			else
+				PIPEWIRE_DEBUG=$(( PIPEWIRE_DEBUG + 1 ))
+			fi
+			export PIPEWIRE_DEBUG
+			;;
+		*)
+			echo "Usage: $0 [-r remote] [-v] command [args...]"
+			exit 0
+			;;
+	esac
+done
+
+shift $(( OPTIND - 1 ))
+
+FIX_SO="/usr/lib/np545xla-camera/libnp545_pw_v4l2_fix.so"
+PW_SO="/usr/lib/aarch64-linux-gnu/pipewire-0.3/v4l2/libpw-v4l2.so"
+
+if [ -z "${LD_PRELOAD:-}" ]; then
+	LD_PRELOAD="${FIX_SO}:${PW_SO}"
+else
+	LD_PRELOAD="${FIX_SO}:${PW_SO}:${LD_PRELOAD}"
+fi
+export LD_PRELOAD
+
+exec "$@"

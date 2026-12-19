@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Control and run direct V4L2 commands against the NP545XLA internal camera."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PWR_DEV = Path("/dev/np545-camera-power")
+SYSFS_ROOT = Path("/sys/bus/platform/drivers/np545-camera-power")
+USB_CAM = Path("/sys/bus/usb/devices/1-2")
+
+
+def find_sysfs_dir() -> Path | None:
+    if not SYSFS_ROOT.is_dir():
+        return None
+    for child in sorted(SYSFS_ROOT.iterdir()):
+        if (child / "policy").is_file():
+            return child
+    return None
+
+
+def find_v4l2_capture_node() -> str | None:
+    v4l_dir = Path("/sys/class/video4linux")
+    if not v4l_dir.is_dir():
+        return None
+    for node in sorted(v4l_dir.glob("video*")):
+        matched = False
+        for parent in node.resolve().parents:
+            if not (parent / "idVendor").is_file():
+                continue
+            vid = (parent / "idVendor").read_text().strip()
+            pid = (parent / "idProduct").read_text().strip()
+            matched = (vid, pid) == ("04f2", "b72f")
+            break
+        if not matched:
+            continue
+        dev = f"/dev/{node.name}"
+        res = subprocess.run(
+            ["v4l2-ctl", "-d", dev, "--list-formats-ext"],
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode == 0 and "'MJPG'" in res.stdout:
+            return dev
+    return None
+
+
+def read_status() -> dict:
+    info: dict = {
+        "driver_present": PWR_DEV.exists(),
+        "policy": None,
+        "powered": None,
+        "active_leases": None,
+        "off_delay_ms": None,
+        "power_on_count": None,
+        "power_off_count": None,
+        "on_ms": None,
+        "usb_1_2_present": USB_CAM.exists(),
+        "v4l2_device": find_v4l2_capture_node(),
+    }
+    if PWR_DEV.exists():
+        try:
+            text = PWR_DEV.read_text().strip()
+            for tok in text.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k in info:
+                        info[k] = int(v) if v.isdigit() else v
+        except PermissionError:
+            sdir = find_sysfs_dir()
+            if sdir:
+                for k in ("policy", "powered", "active_leases", "off_delay_ms",
+                          "power_on_count", "power_off_count", "on_ms"):
+                    p = sdir / k
+                    if p.is_file():
+                        v = p.read_text().strip()
+                        info[k] = int(v) if v.isdigit() else v
+    return info
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = read_status()
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        for k, v in st.items():
+            print(f"{k}: {v}")
+    return 0
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    sdir = find_sysfs_dir()
+    if not sdir:
+        raise SystemExit("np545-camera-power driver is not bound")
+    (sdir / "policy").write_text(args.value + "\n")
+    return cmd_status(argparse.Namespace(json=False))
+
+
+def cmd_off_delay(args: argparse.Namespace) -> int:
+    sdir = find_sysfs_dir()
+    if not sdir:
+        raise SystemExit("np545-camera-power driver is not bound")
+    (sdir / "off_delay_ms").write_text(f"{args.ms}\n")
+    return cmd_status(argparse.Namespace(json=False))
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise SystemExit("Usage: np545xla-camera-ctl run -- <command...>")
+
+    lease_fd = None
+    try:
+        if PWR_DEV.exists():
+            lease_fd = os.open(str(PWR_DEV), os.O_RDWR | os.O_CLOEXEC)
+            os.write(lease_fd, b"acquire\n")
+
+        deadline = time.monotonic() + args.timeout
+        dev = None
+        while time.monotonic() < deadline:
+            dev = find_v4l2_capture_node()
+            if dev:
+                break
+            time.sleep(0.05)
+        if not dev:
+            raise SystemExit(f"Timed out waiting {args.timeout:.1f}s for 04f2:b72f V4L2 capture node")
+
+        env = os.environ.copy()
+        env["NP545_CAMERA_DEV"] = dev
+        proc = subprocess.run(cmd, env=env)
+        return proc.returncode
+    finally:
+        if lease_fd is not None:
+            os.close(lease_fd)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show camera power controller and USB/V4L2 status")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_pol = sub.add_parser("policy", help="Set power policy (on-demand, always-on, off)")
+    p_pol.add_argument("value", choices=("on-demand", "always-on", "off"))
+    p_pol.set_defaults(func=cmd_policy)
+
+    p_del = sub.add_parser("off-delay", help="Set idle power-off delay in ms (0-60000)")
+    p_del.add_argument("ms", type=int)
+    p_del.set_defaults(func=cmd_off_delay)
+
+    p_run = sub.add_parser("run", help="Acquire camera power lease, wait for /dev/video*, and run command")
+    p_run.add_argument("--timeout", type=float, default=5.0)
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
+    p_run.set_defaults(func=cmd_run)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

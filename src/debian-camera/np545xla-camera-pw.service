@@ -1,0 +1,15 @@
+[Unit]
+Description=NP545XLA on-demand PipeWire internal camera provider
+ConditionUser=!lightdm
+ConditionPathExists=/dev/np545-camera-power
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/np545xla-camera/np545xla-camera-pw
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service

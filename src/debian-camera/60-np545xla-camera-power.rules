@@ -1,0 +1,1 @@
+KERNEL=="np545-camera-power", SUBSYSTEM=="misc", GROUP="video", MODE="0660", TAG+="uaccess"

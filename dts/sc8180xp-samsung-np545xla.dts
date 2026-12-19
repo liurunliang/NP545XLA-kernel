@@ -115,6 +115,17 @@
 		regulator-always-on;
 	};
 
+	/* Internal USB UVC camera power gate (DSDT GIO0.GPO2 CAME / GPIO166).
+	 * Managed on-demand by np545_camera_power instead of a permanent gpio-hog
+	 * so idle S0 power and s2idle sleep-charging cycles keep GPIO166 LOW.
+	 */
+	camera-power {
+		compatible = "samsung,np545xla-camera-power";
+		enable-gpios = <&tlmm 166 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_en_default>;
+	};
+
 	sound: sound {
 		compatible = "qcom,sdm845-sndcard";
 		model = "Samsung-NP545XLA";
@@ -1312,5 +1323,13 @@
 		function = "gpio";
 		bias-pull-down;
 		drive-strength = <2>;
+	};
+
+	/* Internal USB camera power enable (DSDT GIO0.GPO2 CAME / GPIO166) */
+	cam_en_default: cam-enable-state {
+		pins = "gpio166";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
 	};
 };
