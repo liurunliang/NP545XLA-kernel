@@ -275,6 +275,56 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
+USBC_SHUTDOWN_INIT = r'''#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "NC_KERNEL_NOTES_SHA256=$(sha256sum /sys/kernel/notes | cut -d' ' -f1)"
+fail() { echo "NC_QEMU_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
+trap 'fail unexpected_exit' EXIT
+set -e
+echo enabled > /sys/class/rtc/rtc0/device/power/wakeup
+echo s2idle > /sys/power/mem_sleep
+insmod /np545_battery.ko
+insmod /np545_charge_sim.ko second_port=1 usbc_sim=1
+insmod /np545_charger.ko dual_port=1
+p=/sys/class/power_supply/np545-usb-c
+s=/sys/devices/platform/np545-charge-sim
+c=/sys/devices/platform/np545-charger
+wait_value() {
+    i=0
+    while [ "$i" -lt 45 ]; do
+        actual=$(cat "$1" 2>/dev/null || true)
+        [ "$actual" = "$2" ] && return 0
+        sleep 1; i=$((i+1))
+    done
+    fail "$1 wanted=$2 actual=$actual"
+}
+wait_value "$p/constant_charge_current" 3776000
+grep -q '^port0 .*sm5504=0x24 .*mux=usb3' "$c/usbc_status" || fail usbc_port0_status
+grep -q '^port1 ' "$c/usbc_status" || fail usbc_port1_status
+[ "$(cat /sys/module/np545_charge_sim/parameters/mux_sets)" -gt 0 ] || fail mux_sets_zero
+[ "$(cat /sys/module/np545_charge_sim/parameters/sw_sets)" -gt 0 ] || fail sw_sets_zero
+# Bug 1 regression: rmmod with active USB-C mux/switch/SM5504/GPIOs must not UAF Oops.
+rmmod np545_charger
+[ ! -e "$p" ] || fail stale_supply_after_usbc_rmmod
+grep -q 'target=0' "$s/registers" || fail target_nonzero_after_usbc_rmmod
+# Bug 2 regression: reboot -f with np545_charger + s2idle maintenance + USB-C still bound must not deadlock.
+insmod /np545_charger.ko dual_port=1
+wait_value "$p/constant_charge_current" 3776000
+echo Y > /sys/module/np545_charger/parameters/single_cycle_test
+echo mem > /sys/power/state
+echo N > /sys/module/np545_charger/parameters/single_cycle_test
+wait_value "$p/constant_charge_current" 3776000
+echo NC_USBC_SHUTDOWN_READY
+echo NC_QEMU_PASS
+trap - EXIT
+reboot -f
+while :; do sleep 1; done
+'''
+
 DUAL_CASES = r"""
 wait_value "$c/active_port" ic10
 # M1: Idle peer wake garbage (0xffff4400) and transient -EAGAIN must not stop active charge.
@@ -444,27 +494,81 @@ poweroff -f
 while :; do sleep 1; done
 '''
 
+USBC_SHUTDOWN_INIT = r'''#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "NC_KERNEL_NOTES_SHA256=$(sha256sum /sys/kernel/notes | cut -d' ' -f1)"
+fail() { echo "NC_QEMU_FAIL $*"; poweroff -f; while :; do sleep 1; done; }
+trap 'fail unexpected_exit' EXIT
+set -e
+echo enabled > /sys/class/rtc/rtc0/device/power/wakeup
+echo s2idle > /sys/power/mem_sleep
+insmod /np545_battery.ko
+insmod /np545_charge_sim.ko second_port=1 usbc_sim=1
+insmod /np545_charger.ko dual_port=1
+p=/sys/class/power_supply/np545-usb-c
+s=/sys/devices/platform/np545-charge-sim
+c=/sys/devices/platform/np545-charger
+wait_value() {
+    i=0
+    while [ "$i" -lt 45 ]; do
+        actual=$(cat "$1" 2>/dev/null || true)
+        [ "$actual" = "$2" ] && return 0
+        sleep 1; i=$((i+1))
+    done
+    fail "$1 wanted=$2 actual=$actual"
+}
+wait_value "$p/constant_charge_current" 3776000
+grep -q '^port0 .*sm5504=0x24 .*mux=usb3' "$c/usbc_status" || fail usbc_port0_status
+grep -q '^port1 ' "$c/usbc_status" || fail usbc_port1_status
+[ "$(cat /sys/module/np545_charge_sim/parameters/mux_sets)" -gt 0 ] || fail mux_sets_zero
+[ "$(cat /sys/module/np545_charge_sim/parameters/sw_sets)" -gt 0 ] || fail sw_sets_zero
+# Bug 1 regression: rmmod with active USB-C mux/switch/SM5504/GPIOs must not UAF Oops.
+rmmod np545_charger
+[ ! -e "$p" ] || fail stale_supply_after_usbc_rmmod
+grep -q 'target=0' "$s/registers" || fail target_nonzero_after_usbc_rmmod
+# Bug 2 regression: reboot -f with np545_charger + s2idle maintenance + USB-C still bound must not deadlock.
+insmod /np545_charger.ko dual_port=1
+wait_value "$p/constant_charge_current" 3776000
+echo Y > /sys/module/np545_charger/parameters/single_cycle_test
+echo mem > /sys/power/state
+echo N > /sys/module/np545_charger/parameters/single_cycle_test
+wait_value "$p/constant_charge_current" 3776000
+echo NC_USBC_SHUTDOWN_READY
+echo NC_QEMU_PASS
+trap - EXIT
+reboot -f
+while :; do sleep 1; done
+'''
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for n in ('image','busybox','modules','output'): p.add_argument('--'+n,type=Path,required=True)
     p.add_argument('--qemu',default='qemu-system-aarch64')
     p.add_argument('--sleep-case',type=int,choices=(1,2,3,4,5,6,7))
     p.add_argument('--dual-port', action='store_true', help='Exercise the opt-in IC19 bus and shared charger')
+    p.add_argument('--usbc', action='store_true', help='Exercise USB-C mux/switch rmmod and live reboot -f shutdown')
     p.add_argument('--no-pm', action='store_true', help='Baseline kernel without CONFIG_PM_DEBUG')
     a=p.parse_args()
     a.output.mkdir(parents=True,exist_ok=False)
     files={'bin/busybox':a.busybox}
     for name in ('np545_battery','np545_charge_sim','np545_charger'):files[name+'.ko']=a.modules/(name+'.ko')
-    cpio.INIT=SLEEP_INIT.replace('@CASE@',str(a.sleep_case)) if a.sleep_case else INIT
-    if a.no_pm:
-        cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
-    if a.dual_port:
-        cpio.INIT = cpio.INIT.replace('insmod /np545_charger.ko', 'insmod /np545_charger.ko dual_port=1')
-        cpio.INIT = cpio.INIT.replace('insmod /np545_charge_sim.ko', 'insmod /np545_charge_sim.ko second_port=1')
-        if a.sleep_case:
-            cpio.INIT = cpio.INIT.replace('r=/sys/class/rtc/rtc0', 'test "$(cat "$c/active_port")" = ic19 || fail wrong_sleep_port\nr=/sys/class/rtc/rtc0')
-        else:
-            cpio.INIT = cpio.INIT.replace('echo precharge >', DUAL_CASES + '\necho precharge >', 1)
+    if a.usbc:
+        cpio.INIT = USBC_SHUTDOWN_INIT
+    else:
+        cpio.INIT=SLEEP_INIT.replace('@CASE@',str(a.sleep_case)) if a.sleep_case else INIT
+        if a.no_pm:
+            cpio.INIT=INIT.replace('echo devices > /sys/power/pm_test\necho mem > /sys/power/state\necho none > /sys/power/pm_test', 'echo NC_PM_SKIPPED')
+        if a.dual_port:
+            cpio.INIT = cpio.INIT.replace('insmod /np545_charger.ko', 'insmod /np545_charger.ko dual_port=1')
+            cpio.INIT = cpio.INIT.replace('insmod /np545_charge_sim.ko', 'insmod /np545_charge_sim.ko second_port=1')
+            if a.sleep_case:
+                cpio.INIT = cpio.INIT.replace('r=/sys/class/rtc/rtc0', 'test "$(cat "$c/active_port")" = ic19 || fail wrong_sleep_port\nr=/sys/class/rtc/rtc0')
+            else:
+                cpio.INIT = cpio.INIT.replace('echo precharge >', DUAL_CASES + '\necho precharge >', 1)
     ramdisk=a.output.resolve()/'test.cpio';ramdisk.write_bytes(cpio.archive(files))
     dtb=a.output.resolve()/'fake.dtb'
     base=[a.qemu,'-nodefaults','-accel','hvf','-cpu','host','-m','768','-smp','2',
@@ -481,6 +585,43 @@ def main():
     put(bus,'#address-cells',1,kind='u');put(bus,'#size-cells',0,kind='u')
     put(bus+'/battery@b','compatible','samsung,np545xla-battery-ro')
     put(bus+'/battery@b','reg',11,kind='u')
+    if a.usbc:
+        dts_dump = subprocess.check_output(['dtc', '-q', '-I', 'dtb', '-O', 'dts', str(dtb)], text=True)
+        max_ph = max((int(m.group(1), 16) for m in re.finditer(r'\bphandle\s*=\s*<0x([0-9a-fA-F]+)>', dts_dump)), default=0)
+        ph_phy0, ph_phy1, ph_c0, ph_c1 = max_ph + 1, max_ph + 2, max_ph + 3, max_ph + 4
+        for phy, ep_ph, rem_ph in (
+            ('/soc@0/phy@88e8000', ph_phy0, ph_c0),
+            ('/soc@0/phy@88ee000', ph_phy1, ph_c1),
+        ):
+            subprocess.run(['fdtput', '-c', str(dtb), phy], check=True)
+            subprocess.run(['fdtput', str(dtb), phy, 'orientation-switch'], check=True)
+            subprocess.run(['fdtput', str(dtb), phy, 'mode-switch'], check=True)
+            subprocess.run(['fdtput', '-c', str(dtb), f'{phy}/ports'], check=True)
+            put(f'{phy}/ports', '#address-cells', 1, kind='u')
+            put(f'{phy}/ports', '#size-cells', 0, kind='u')
+            subprocess.run(['fdtput', '-c', str(dtb), f'{phy}/ports/port@0'], check=True)
+            put(f'{phy}/ports/port@0', 'reg', 0, kind='u')
+            subprocess.run(['fdtput', '-c', str(dtb), f'{phy}/ports/port@0/endpoint'], check=True)
+            put(f'{phy}/ports/port@0/endpoint', 'phandle', ep_ph, kind='u')
+            put(f'{phy}/ports/port@0/endpoint', 'remote-endpoint', rem_ph, kind='u')
+        subprocess.run(['fdtput', '-c', str(dtb), '/np545-usbc'], check=True)
+        put('/np545-usbc', 'compatible', 'samsung,np545xla-usbc')
+        put('/np545-usbc', '#address-cells', 1, kind='u')
+        put('/np545-usbc', '#size-cells', 0, kind='u')
+        for idx, (ep_ph, rem_ph, label) in enumerate(((ph_c0, ph_phy0, 'USB-C0'), (ph_c1, ph_phy1, 'USB-C1'))):
+            conn = f'/np545-usbc/connector@{idx}'
+            subprocess.run(['fdtput', '-c', str(dtb), conn], check=True)
+            put(conn, 'compatible', 'usb-c-connector')
+            put(conn, 'label', label)
+            put(conn, 'reg', idx, kind='u')
+            subprocess.run(['fdtput', '-c', str(dtb), f'{conn}/ports'], check=True)
+            put(f'{conn}/ports', '#address-cells', 1, kind='u')
+            put(f'{conn}/ports', '#size-cells', 0, kind='u')
+            subprocess.run(['fdtput', '-c', str(dtb), f'{conn}/ports/port@0'], check=True)
+            put(f'{conn}/ports/port@0', 'reg', 0, kind='u')
+            subprocess.run(['fdtput', '-c', str(dtb), f'{conn}/ports/port@0/endpoint'], check=True)
+            put(f'{conn}/ports/port@0/endpoint', 'phandle', ep_ph, kind='u')
+            put(f'{conn}/ports/port@0/endpoint', 'remote-endpoint', rem_ph, kind='u')
     serial=a.output.resolve()/'serial.log'
     loglevel = 7 if a.sleep_case in (5, 6, 7) else 6
     command=[*base,'-machine','virt,acpi=off,gic-version=3','-dtb',str(dtb),
@@ -497,7 +638,11 @@ def main():
         assert not any(s in trace for s in ('NC_QEMU_FAIL','BUG:','WARNING:','Oops:')),trace[-6000:]
         result['kernel_notes_sha256']=re.search(r'NC_KERNEL_NOTES_SHA256=([a-f0-9]{64})', trace).group(1)
         result['dual_port'] = a.dual_port
-        if a.dual_port and not a.sleep_case:
+        result['usbc'] = a.usbc
+        if a.usbc:
+            assert 'NC_USBC_SHUTDOWN_READY' in trace, trace[-6000:]
+            assert 'Restarting system' in trace, trace[-6000:]
+        elif a.dual_port and not a.sleep_case:
             assert 'NC_DUAL_PORT_PASS' in trace
         result['pm_tested']=not a.no_pm
         result['sleep_case']=a.sleep_case

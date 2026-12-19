@@ -12,6 +12,9 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/sysfs.h>
+#if IS_ENABLED(CONFIG_TYPEC)
+#include <linux/usb/typec_mux.h>
+#endif
 
 static unsigned int sleep_case;
 module_param(sleep_case, uint, 0444);
@@ -28,6 +31,13 @@ static struct platform_device *pdev;
 static struct i2c_adapter pd_bus, second_bus, bat_bus;
 static bool second_port;
 module_param(second_port, bool, 0444);
+static bool usbc_sim;
+module_param(usbc_sim, bool, 0444);
+static unsigned int mux_sets, sw_sets;
+module_param(mux_sets, uint, 0444);
+module_param(sw_sets, uint, 0444);
+static u8 sim_gpio_dir_out[190];
+static u8 sim_gpio_val[190];
 
 struct sim_port {
 	u32 pdos[7];
@@ -160,6 +170,17 @@ static int sbs(u8 reg)
 	}
 }
 
+static bool is_usbc_arm_cmd(const u8 *data, unsigned int len)
+{
+	if (len == 5 && data[2] == 0x03 && data[3] == 0x08)
+		return true;
+	if (len == 4 && data[2] == 0x0f && data[3] == 0x06)
+		return true;
+	if (len == 4 && data[2] == 0x03 && (data[3] == 0x31 || data[3] == 0x42))
+		return true;
+	return false;
+}
+
 static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 {
 	u8 *data;
@@ -170,6 +191,18 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 	struct sim_port *other = adap == &second_bus ? &ports[0] : &ports[1];
 
 	mutex_lock(&lock);
+	if (usbc_sim && is_pd && msgs[0].addr == 0x14) {
+		if (count == 2 && !(msgs[0].flags & I2C_M_RD) &&
+		    (msgs[1].flags & I2C_M_RD) && msgs[0].len == 1 && msgs[1].len == 1) {
+			msgs[1].buf[0] = msgs[0].buf[0] == 0x01 ? 0x01 : 0x00;
+		} else if (count == 1 && !(msgs[0].flags & I2C_M_RD) && msgs[0].len == 2) {
+			/* Accept SM5504 init/switch writes. */
+		} else {
+			ret = -EINVAL;
+		}
+		mutex_unlock(&lock);
+		return ret;
+	}
 	if (is_pd && !p->attached) {
 		if (count == 2 && msgs[0].addr == 0x33 && msgs[0].len == 2 &&
 		    !(msgs[0].flags & I2C_M_RD) && (msgs[1].flags & I2C_M_RD)) {
@@ -218,6 +251,8 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 				   data[5] == 0 && data[7] == 0 && !p->quiet) {
 				p->sw = 0;
 				sync_vbus();
+			} else if (usbc_sim && !p->quiet && is_usbc_arm_cmd(data, msgs[0].len)) {
+				/* Accept S2MM005 DRP/VDM arming commands. */
 			} else {
 				wrong_port_writes++;
 				ret = -ENXIO;
@@ -266,6 +301,8 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 		if (is_pd && msgs[0].addr == 0x33 && msgs[0].len >= 3 && data[0] == 0 && data[1] == 0x10) {
 			if (msgs[0].len == 3 && data[2] == 1) {
 				p->irq_low = false;
+			} else if (usbc_sim && is_usbc_arm_cmd(data, msgs[0].len)) {
+				/* Accept S2MM005 DRP/VDM arming commands. */
 			} else if (msgs[0].len >= 4 && data[2] == 3) {
 				switch (data[3]) {
 				case 0x92: break;
@@ -318,11 +355,41 @@ static int transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int count)
 }
 static u32 functionality(struct i2c_adapter *a) { return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL; }
 static const struct i2c_algorithm algo = { .master_xfer = transfer, .functionality = functionality };
-static int direction(struct gpio_chip *gc, unsigned int offset) { return 1; }
-static int input(struct gpio_chip *gc, unsigned int offset) { return 0; }
+static int direction(struct gpio_chip *gc, unsigned int offset)
+{
+	if (offset < ARRAY_SIZE(sim_gpio_dir_out) && READ_ONCE(sim_gpio_dir_out[offset]))
+		return 0;
+	return 1;
+}
+static int input(struct gpio_chip *gc, unsigned int offset)
+{
+	if (offset < ARRAY_SIZE(sim_gpio_dir_out))
+		WRITE_ONCE(sim_gpio_dir_out[offset], 0);
+	return 0;
+}
+static int output(struct gpio_chip *gc, unsigned int offset, int value)
+{
+	if (offset < ARRAY_SIZE(sim_gpio_dir_out)) {
+		WRITE_ONCE(sim_gpio_dir_out[offset], 1);
+		WRITE_ONCE(sim_gpio_val[offset], !!value);
+	}
+	return 0;
+}
+static int set_gpio(struct gpio_chip *gc, unsigned int offset, int value)
+{
+	if (offset < ARRAY_SIZE(sim_gpio_val))
+		WRITE_ONCE(sim_gpio_val[offset], !!value);
+	return 0;
+}
 static int get(struct gpio_chip *gc, unsigned int offset)
 {
-	return offset == 119 ? !READ_ONCE(ports[1].irq_low) : !READ_ONCE(ports[0].irq_low);
+	if (offset == 119)
+		return !READ_ONCE(ports[1].irq_low);
+	if (offset == 101)
+		return !READ_ONCE(ports[0].irq_low);
+	if (offset < ARRAY_SIZE(sim_gpio_val))
+		return READ_ONCE(sim_gpio_val[offset]);
+	return 0;
 }
 static int to_irq(struct gpio_chip *gc, unsigned int offset)
 {
@@ -614,6 +681,92 @@ static struct platform_driver sim_driver = {
 	.probe = sim_probe, .remove = sim_remove,
 	.driver = { .name = "np545-charge-sim", .pm = &sim_pm },
 };
+#if IS_ENABLED(CONFIG_TYPEC)
+static struct device_node *sim_phy_np[2];
+static struct typec_switch_dev *sim_sw[2];
+static struct typec_mux_dev *sim_mux[2];
+
+static int sim_sw_set(struct typec_switch_dev *sw, enum typec_orientation orientation)
+{
+	sw_sets++;
+	return 0;
+}
+
+static int sim_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	mux_sets++;
+	return 0;
+}
+
+static void unregister_sim_typec(void)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (sim_mux[i]) {
+			typec_mux_unregister(sim_mux[i]);
+			sim_mux[i] = NULL;
+		}
+		if (sim_sw[i]) {
+			typec_switch_unregister(sim_sw[i]);
+			sim_sw[i] = NULL;
+		}
+		if (sim_phy_np[i]) {
+			of_node_put(sim_phy_np[i]);
+			sim_phy_np[i] = NULL;
+		}
+	}
+}
+
+static int register_sim_typec(void)
+{
+	static const char *const paths[2] = {
+		"/soc@0/phy@88e8000",
+		"/soc@0/phy@88ee000",
+	};
+	int i, count = second_port ? 2 : 1;
+
+	if (!usbc_sim)
+		return 0;
+	for (i = 0; i < count; i++) {
+		struct typec_switch_desc sw_desc = {};
+		struct typec_mux_desc mux_desc = {};
+
+		sim_phy_np[i] = of_find_node_by_path(paths[i]);
+		if (!sim_phy_np[i]) {
+			unregister_sim_typec();
+			return -ENODEV;
+		}
+		sw_desc.fwnode = of_fwnode_handle(sim_phy_np[i]);
+		sw_desc.set = sim_sw_set;
+		sw_desc.name = i == 0 ? "sim-sw0" : "sim-sw1";
+		sim_sw[i] = typec_switch_register(&pdev->dev, &sw_desc);
+		if (IS_ERR(sim_sw[i])) {
+			int err = PTR_ERR(sim_sw[i]);
+
+			sim_sw[i] = NULL;
+			unregister_sim_typec();
+			return err;
+		}
+		mux_desc.fwnode = of_fwnode_handle(sim_phy_np[i]);
+		mux_desc.set = sim_mux_set;
+		mux_desc.name = i == 0 ? "sim-mux0" : "sim-mux1";
+		sim_mux[i] = typec_mux_register(&pdev->dev, &mux_desc);
+		if (IS_ERR(sim_mux[i])) {
+			int err = PTR_ERR(sim_mux[i]);
+
+			sim_mux[i] = NULL;
+			unregister_sim_typec();
+			return err;
+		}
+	}
+	return 0;
+}
+#else
+static void unregister_sim_typec(void) {}
+static int register_sim_typec(void) { return 0; }
+#endif
+
 static int __init sim_init(void)
 {
 	int ret, active = (second_port && sleep_case) ? 1 : 0;
@@ -644,8 +797,13 @@ static int __init sim_init(void)
 		irq_clear_status_flags(irq + 1, IRQ_NOREQUEST | IRQ_NOPROBE);
 	}
 	gpio.label = "3100000.pinctrl"; gpio.parent = &pdev->dev; gpio.owner = THIS_MODULE;
-	gpio.base = -1; gpio.ngpio = second_port ? 120 : 102; gpio.get_direction = direction;
-	gpio.direction_input = input; gpio.get = get; gpio.to_irq = to_irq;
+	gpio.base = -1; gpio.ngpio = usbc_sim ? 190 : second_port ? 120 : 102;
+	gpio.get_direction = direction; gpio.direction_input = input;
+	if (usbc_sim) {
+		gpio.direction_output = output;
+		gpio.set = set_gpio;
+	}
+	gpio.get = get; gpio.to_irq = to_irq;
 	ret = gpiochip_add_data(&gpio, NULL);
 	if (ret) goto descriptor;
 	ret = add_bus(&pd_bus, "np545-fake-pd", "/soc@0/geniqup@ac0000/i2c@a84000");
@@ -689,6 +847,13 @@ static int __init sim_init(void)
 		led_classdev_unregister(&sim_leds[0].cdev);
 		goto led0_err;
 	}
+	ret = register_sim_typec();
+	if (ret) {
+		led_classdev_unregister(&sim_leds[2].cdev);
+		led_classdev_unregister(&sim_leds[1].cdev);
+		led_classdev_unregister(&sim_leds[0].cdev);
+		goto led0_err;
+	}
 	return 0;
 led0_err:
 	if (second_port) {
@@ -713,6 +878,7 @@ driver:
 }
 static void __exit sim_exit(void)
 {
+	unregister_sim_typec();
 	led_classdev_unregister(&sim_leds[2].cdev);
 	led_classdev_unregister(&sim_leds[1].cdev);
 	led_classdev_unregister(&sim_leds[0].cdev);

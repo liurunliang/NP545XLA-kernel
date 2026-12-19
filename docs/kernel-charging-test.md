@@ -9,7 +9,7 @@ GPIO 唤醒维护、USB 根盘保留、UPower 1.90.9 可写起止阈值与 `pmc8
 
 ### 构建、安装与晋升
 
-在 ARM64 Debian 构建环境执行（需具备 12 项通过的离线 QEMU 验收目录 `--validation`）：
+在远端打包机 `liurunliang@10.86.106.202`（Debian 13 打包环境；涉及 `arm64` 模块构建与 QEMU 验收时在其 `arm64` 容器/chroot 或具备 `qemu-system-aarch64` / `grub-efi-arm64-bin` 的环境中）执行（需具备 12 项通过的离线 QEMU 验收目录 `--validation`）：
 
 ```sh
 python3 src/build-latest-charging-boot.py \

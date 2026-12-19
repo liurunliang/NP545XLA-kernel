@@ -126,6 +126,80 @@
 		pinctrl-0 = <&cam_en_default>;
 	};
 
+	/* Dual USB-C connector graph binding S2MM005 controller to QMP Combo PHYs. */
+	np545-usbc {
+		compatible = "samsung,np545xla-usbc";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		connector@0 {
+			compatible = "usb-c-connector";
+			label = "USB-C0";
+			reg = <0>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					usbc0_ss_ep: endpoint {
+						remote-endpoint = <&usb_prim_qmpphy_out>;
+					};
+				};
+			};
+		};
+
+		connector@1 {
+			compatible = "usb-c-connector";
+			label = "USB-C1";
+			reg = <1>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					usbc1_ss_ep: endpoint {
+						remote-endpoint = <&usb_sec_qmpphy_out>;
+					};
+				};
+			};
+		};
+	};
+
+	/* Persistent dual-port DRM HPD bridge for mdss_dp0 / mdss_dp1. */
+	np545-dp-hpd-bridge {
+		compatible = "samsung,np545xla-dp-hpd-bridge";
+		pinctrl-names = "default";
+		pinctrl-0 = <&usbc_mux_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		bridge@0 {
+			reg = <0>;
+
+			port {
+				dp0_hpd_in: endpoint {
+					remote-endpoint = <&mdss_dp0_out>;
+				};
+			};
+		};
+
+		bridge@1 {
+			reg = <1>;
+
+			port {
+				dp1_hpd_in: endpoint {
+					remote-endpoint = <&mdss_dp1_out>;
+				};
+			};
+		};
+	};
+
 	sound: sound {
 		compatible = "qcom,sdm845-sndcard";
 		model = "Samsung-NP545XLA";
@@ -529,6 +603,26 @@
 	};
 };
 
+/* I2C11 (QUP1 SE3, ACPI IC12) — Port 1 Parade PS5169 USB3/DP redriver (0x30) */
+&i2c11 {
+	clock-frequency = <400000>;
+
+	pinctrl-0 = <&i2c11_active>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
+/* I2C14 (QUP2 SE4, ACPI IC15) — Port 0 Parade PS5169 USB3/DP redriver (0x28) */
+&i2c14 {
+	clock-frequency = <400000>;
+
+	pinctrl-0 = <&i2c14_active>;
+	pinctrl-names = "default";
+
+	status = "okay";
+};
+
 /* I2C17 (QUP2 SE1) — SAR proximity sensor 2
  * ACPI IC18 at 0x00C80000 = DT i2c17 (QUP2 SE1), pins gpio55/gpio56
  */
@@ -730,7 +824,14 @@
 	vdda-phy-supply = <&vreg_l3c_1p2>;
 	vdda-pll-supply = <&vreg_l5e_0p88>;
 
+	orientation-switch;
+	mode-switch;
+
 	status = "okay";
+};
+
+&usb_prim_qmpphy_out {
+	remote-endpoint = <&usbc0_ss_ep>;
 };
 
 /* Secondary USB (USB-C port 2) */
@@ -754,7 +855,14 @@
 	vdda-phy-supply = <&vreg_l3c_1p2>;
 	vdda-pll-supply = <&vreg_l5e_0p88>;
 
+	orientation-switch;
+	mode-switch;
+
 	status = "okay";
+};
+
+&usb_sec_qmpphy_out {
+	remote-endpoint = <&usbc1_ss_ep>;
 };
 
 /* Mid-speed USB (USB-A port) */
@@ -840,6 +948,26 @@
 &mdss_edp_out {
 	data-lanes = <0 1 2 3>;
 	remote-endpoint = <&samsung_edp_in>;
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&dp0_hpd_in>;
+};
+
+&mdss_dp1 {
+	status = "okay";
+};
+
+&mdss_dp1_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&dp1_hpd_in>;
 };
 
 /* ==================== Remoteprocs & Built-in Audio ==================== */
@@ -1134,11 +1262,11 @@
 
 &tlmm {
 	/*
-	 * Samsung uses gpio50 for the lid switch (confirmed from DSDT LIDR field).
-	 * The Lenovo Flex 5G reserves gpio47-50, but Samsung does NOT.
-	 * Only reserve gpio0-3 (trustzone) and gpio47-49.
+	 * Samsung uses gpio47-48 for IC15 (i2c14, Port 0 PS5169 redriver) and
+	 * gpio50 for the lid switch (confirmed from DSDT PEP0/LIDR).
+	 * Only reserve gpio0-3 (trustzone) and gpio49.
 	 */
-	gpio-reserved-ranges = <0 4>, <47 3>;
+	gpio-reserved-ranges = <0 4>, <49 1>;
 
 	uart12_default: uart12-default-state {
 		pins = "gpio83", "gpio84";
@@ -1331,5 +1459,39 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-down;
+	};
+
+	/* I2C11 — Port 1 Parade PS5169 redriver (QUP1 SE3, ACPI IC12) */
+	i2c11_active: i2c11-active-state {
+		pins = "gpio94", "gpio95";
+		function = "qup11";
+		bias-pull-up;
+		drive-strength = <2>;
+	};
+
+	/* I2C14 — Port 0 Parade PS5169 redriver (QUP2 SE4, ACPI IC15) */
+	i2c14_active: i2c14-active-state {
+		pins = "gpio47", "gpio48";
+		function = "qup14";
+		bias-pull-up;
+		drive-strength = <2>;
+	};
+
+	/* USB-C 5V OTG boost enables, CC orientation inputs, USB2/AUX mux pins */
+	usbc_mux_default: usbc-mux-default-state {
+		otg-vbus-pins {
+			pins = "gpio13", "gpio14";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		mux-ctrl-pins {
+			pins = "gpio27", "gpio38", "gpio58", "gpio134",
+			       "gpio186", "gpio187", "gpio188";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 };

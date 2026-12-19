@@ -24,10 +24,15 @@
 #endif
 #if IS_ENABLED(CONFIG_TYPEC)
 #include <linux/usb/typec.h>
+#include <linux/usb/typec_altmode.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
 #endif
 #include <linux/workqueue.h>
 #include <linux/unaligned.h>
 #include "np545_battery.h"
+#include "np545_dp_hpd.h"
+#include "np545_typec_usbc.h"
 
 static char *consumers[] = { "np545-battery" };
 /* Enabled only by the dual-port candidate loader. */
@@ -83,7 +88,7 @@ struct np545_charger {
 	struct gpio_desc *gpio[2];
 	struct power_supply *battery, *supply;
 	struct nc_controller core;
-	bool suspended, removing, bat_ext_registered;
+	bool suspended, removing, stopped, bat_ext_registered;
 #ifdef NP545_S2IDLE_MAINTENANCE
 	bool maintenance_registered, maintenance_resumed;
 #ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
@@ -114,9 +119,31 @@ struct np545_charger {
 	struct mutex tc_lock;
 	struct typec_port *tc_port[2];
 	struct typec_partner *tc_partner[2];
+	struct typec_altmode *tc_dp_altmode[2];
+	struct device_node *tc_conn_np[2];
+	struct typec_switch *tc_sw[2];
+	struct typec_mux *tc_mux[2];
+	struct typec_altmode dp_mux_alt;
 	bool tc_attached[2];
 	bool tc_pd[2];
+	bool tc_source[2];
+	bool tc_dfp[2];
+	bool tc_flip[2];
+	bool tc_dp_active[2];
+	u32 tc_dp_vdo[2];
 #endif
+	bool usbc_enabled;
+	bool usbc_resync;
+	struct i2c_client *sm5504[2];
+	struct i2c_client *ps5169[2];
+	struct gpio_desc *cc_dir_gpio[2];
+	struct gpio_desc *otg_vbus_gpio[2];
+	struct gpio_desc *usb2_en_gpio;
+	struct gpio_desc *aux_oe_gpio[2];
+	struct gpio_desc *aux_sel_gpio[2];
+	struct np545_usbc_port_state usbc[2];
+	int (*dp_hpd_set)(unsigned int port, bool connected);
+	int (*dp_hpd_irq)(unsigned int port);
 #if IS_ENABLED(CONFIG_LEDS_TRIGGERS)
 	struct mutex led_lock;
 	struct led_trigger trig_charging;
@@ -134,6 +161,15 @@ static struct gpiod_lookup_table gpio_lookup = {
 	.table = {
 		GPIO_LOOKUP("3100000.pinctrl", 101, "event", GPIO_ACTIVE_HIGH),
 		GPIO_LOOKUP("3100000.pinctrl", 119, "ic19-event", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 38, "p0-cc-dir", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 58, "p1-cc-dir", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 13, "p0-otg-vbus", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 14, "p1-otg-vbus", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 134, "p0-usb2-en", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 188, "p0-aux-oe", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 187, "p0-aux-sel", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 186, "p1-aux-oe", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("3100000.pinctrl", 27, "p1-aux-sel", GPIO_ACTIVE_HIGH),
 		{}
 	},
 };
@@ -263,6 +299,589 @@ static int port_set_consumer(struct np545_charger *c, enum pd_port port, bool on
 	ret = nc_set_consumer(&c->core, on);
 	c->port = owner;
 	return ret;
+}
+
+static int port_set_provider(struct np545_charger *c, enum pd_port port, bool on)
+{
+	enum pd_port owner = c->port;
+	int ret;
+
+	c->port = port;
+	ret = nc_set_provider(&c->core, on);
+	c->port = owner;
+	return ret;
+}
+
+static int write_port_pd(struct i2c_client *pd, const u8 *data, unsigned int len)
+{
+	int ret = i2c_master_send(pd, data, len);
+
+	return ret == len ? 0 : ret < 0 ? ret : -EIO;
+}
+
+static int i2c_reg8_read(struct i2c_client *client, u8 reg, u8 *val)
+{
+	struct i2c_msg msgs[] = {
+		{ .addr = client->addr, .len = 1, .buf = &reg },
+		{ .addr = client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+	int ret;
+
+	if (!client)
+		return -ENODEV;
+	ret = i2c_transfer(client->adapter, msgs, 2);
+	return ret == 2 ? 0 : ret < 0 ? ret : -EIO;
+}
+
+static int i2c_reg8_write(struct i2c_client *client, u8 reg, u8 val)
+{
+	u8 buf[2] = { reg, val };
+	int ret;
+
+	if (!client)
+		return -ENODEV;
+	ret = i2c_master_send(client, buf, sizeof(buf));
+	return ret == sizeof(buf) ? 0 : ret < 0 ? ret : -EIO;
+}
+
+static void usbc_dp_hpd_update(struct np545_charger *c, enum pd_port port, bool connected)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+
+	if (!c->dp_hpd_set)
+		c->dp_hpd_set = symbol_get(np545_dp_hpd_set);
+	if (!c->dp_hpd_irq)
+		c->dp_hpd_irq = symbol_get(np545_dp_hpd_irq);
+	if (c->dp_hpd_set && (u->dp_hpd_high != connected || c->usbc_resync)) {
+		if (c->dp_hpd_set(port, connected) == 0)
+			u->dp_hpd_high = connected;
+	} else if (!c->dp_hpd_set) {
+		u->dp_hpd_high = false;
+	}
+}
+
+static void usbc_dp_hpd_pulse(struct np545_charger *c, enum pd_port port)
+{
+	if (!c->dp_hpd_irq)
+		c->dp_hpd_irq = symbol_get(np545_dp_hpd_irq);
+	if (c->dp_hpd_irq)
+		c->dp_hpd_irq(port);
+}
+
+static void usbc_set_aux_switch(struct np545_charger *c, enum pd_port port,
+				bool dp_active, bool flip)
+{
+	bool oe_high = true, sel_high = false;
+
+	np545_aux_switch_levels(dp_active, flip, &oe_high, &sel_high);
+	if (dp_active) {
+		/* Set SEL before enabling OE (active-low). */
+		if (c->aux_sel_gpio[port])
+			gpiod_set_value_cansleep(c->aux_sel_gpio[port], sel_high ? 1 : 0);
+		if (c->aux_oe_gpio[port])
+			gpiod_set_value_cansleep(c->aux_oe_gpio[port], oe_high ? 1 : 0);
+	} else {
+		/* Isolate OE (HIGH) first. */
+		if (c->aux_oe_gpio[port])
+			gpiod_set_value_cansleep(c->aux_oe_gpio[port], 1);
+		if (c->aux_sel_gpio[port])
+			gpiod_set_value_cansleep(c->aux_sel_gpio[port], 0);
+	}
+}
+
+static void usbc_sm5504_init(struct np545_charger *c, enum pd_port port)
+{
+	static const struct { u8 reg, val; } seq[] = {
+		{ 0x02, 0xe4 }, { 0x05, 0x00 }, { 0x06, 0x00 },
+		{ 0x13, 0x00 }, { 0x14, 0x01 }, { 0x20, 0x44 },
+		{ 0x3a, 0x00 }, { 0x02, 0xe0 },
+	};
+	u8 id = 0;
+	unsigned int i;
+	int ret;
+
+	if (!c->sm5504[port])
+		return;
+	ret = i2c_reg8_read(c->sm5504[port], 0x01, &id);
+	if (ret) {
+		dev_warn(c->dev, "port%d SM5504 ID read failed: %d\n", port, ret);
+		return;
+	}
+	if ((id & 0x07) != 0x01) {
+		dev_warn(c->dev, "port%d unexpected SM5504 ID 0x%02x\n", port, id);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+		ret = i2c_reg8_write(c->sm5504[port], seq[i].reg, seq[i].val);
+		if (ret) {
+			dev_warn(c->dev, "port%d SM5504 init reg 0x%02x failed: %d\n",
+				 port, seq[i].reg, ret);
+			return;
+		}
+	}
+	c->usbc[port].sm5504_reg13 = 0x00;
+}
+
+static void usbc_sm5504_set(struct np545_charger *c, enum pd_port port, bool attached)
+{
+	u8 want = np545_sm5504_mansw1(attached);
+	int ret;
+
+	if (!c->sm5504[port])
+		return;
+	if (!c->usbc_resync && c->usbc[port].sm5504_reg13 == want)
+		return;
+	ret = i2c_reg8_write(c->sm5504[port], 0x13, want);
+	if (!ret)
+		c->usbc[port].sm5504_reg13 = want;
+	else
+		dev_warn_ratelimited(c->dev, "port%d SM5504 reg 0x13=0x%02x failed: %d\n",
+				     port, want, ret);
+}
+
+static bool usbc_ps5169_tune(struct np545_charger *c, enum pd_port port)
+{
+	const struct np545_ps5169_reg *seq;
+	unsigned int count = 0, i;
+	u8 id_ad = 0, id_ac = 0;
+	int ret;
+
+	if (!c->ps5169[port])
+		return false;
+	ret = i2c_reg8_read(c->ps5169[port], 0xad, &id_ad);
+	if (!ret)
+		ret = i2c_reg8_read(c->ps5169[port], 0xac, &id_ac);
+	if (ret) {
+		if (ret != -ENXIO && ret != -EREMOTEIO)
+			dev_warn_ratelimited(c->dev, "port%d PS5169 ID read failed: %d\n", port, ret);
+		c->usbc[port].ps5169_tuned = false;
+		return false;
+	}
+	if (id_ad != 0x69 || id_ac != 0x87) {
+		dev_warn_once(c->dev, "port%d unexpected PS5169 ID 0x%02x/0x%02x\n",
+			      port, id_ad, id_ac);
+		c->usbc[port].ps5169_tuned = false;
+		return false;
+	}
+	ret = i2c_reg8_write(c->ps5169[port], 0x9d, 0x80);
+	if (ret)
+		return false;
+	usleep_range(10000, 11000);
+	ret = i2c_reg8_write(c->ps5169[port], 0x9d, 0x00);
+	if (ret)
+		return false;
+	seq = np545_ps5169_tune_seq(port, &count);
+	for (i = 0; i < count; i++) {
+		ret = i2c_reg8_write(c->ps5169[port], seq[i].reg, seq[i].val);
+		if (ret) {
+			dev_warn_ratelimited(c->dev, "port%d PS5169 tune reg 0x%02x failed: %d\n",
+					     port, seq[i].reg, ret);
+			c->usbc[port].ps5169_tuned = false;
+			return false;
+		}
+	}
+	c->usbc[port].ps5169_tuned = true;
+	c->usbc[port].ps5169_reg40 = 0x80;
+	return true;
+}
+
+static void usbc_ps5169_set_mode(struct np545_charger *c, enum pd_port port,
+				 enum np545_mux_mode mode, bool flip)
+{
+	u8 r40 = 0x80, ra0 = 0x02, ra1 = 0x00;
+	int ret;
+
+	if (!c->ps5169[port])
+		return;
+	if (!c->usbc[port].ps5169_tuned && !usbc_ps5169_tune(c, port))
+		return;
+	np545_ps5169_mode_regs(mode, flip, &r40, &ra0, &ra1);
+	ret = i2c_reg8_write(c->ps5169[port], 0x40, r40);
+	if (!ret)
+		ret = i2c_reg8_write(c->ps5169[port], 0xa0, ra0);
+	if (!ret)
+		ret = i2c_reg8_write(c->ps5169[port], 0xa1, ra1);
+	if (!ret) {
+		c->usbc[port].ps5169_reg40 = r40;
+	} else {
+		c->usbc[port].ps5169_tuned = false;
+		if (ret != -ENXIO && ret != -EREMOTEIO)
+			dev_warn_ratelimited(c->dev, "port%d PS5169 mode 0x%02x failed: %d\n",
+					     port, r40, ret);
+	}
+}
+
+static void usbc_qmp_set_orientation(struct np545_charger *c, enum pd_port port, bool flip)
+{
+#if IS_ENABLED(CONFIG_TYPEC)
+	if (!c->tc_sw[port])
+		return;
+	typec_switch_set(c->tc_sw[port],
+			 flip ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL);
+#endif
+}
+
+static void usbc_qmp_set_mux(struct np545_charger *c, enum pd_port port,
+			     enum np545_mux_mode mode, u8 dp_pin)
+{
+#if IS_ENABLED(CONFIG_TYPEC)
+	struct typec_mux_state state = {};
+
+	if (!c->tc_mux[port])
+		return;
+	if (mode == NP545_MUX_DP_4LANE) {
+		state.alt = &c->dp_mux_alt;
+		state.mode = dp_pin == NP545_DP_PIN_E ? TYPEC_DP_STATE_E : TYPEC_DP_STATE_C;
+	} else if (mode == NP545_MUX_USB3_DP_2LANE) {
+		state.alt = &c->dp_mux_alt;
+		state.mode = dp_pin == NP545_DP_PIN_F ? TYPEC_DP_STATE_F : TYPEC_DP_STATE_D;
+	} else {
+		state.alt = NULL;
+		state.mode = TYPEC_STATE_USB;
+	}
+	typec_mux_set(c->tc_mux[port], &state);
+#endif
+}
+
+static void usbc_arm_s2mm005(struct np545_charger *c, enum pd_port port, bool allow_drp)
+{
+	static const u8 cmd_vdm_mask[] = { 0x00, 0x10, 0x03, 0x08, 0x14 };
+	static const u8 cmd_drp[]      = { 0x00, 0x10, 0x0f, 0x06 };
+	static const u8 cmd_dp_en[]    = { 0x00, 0x10, 0x03, 0x31 };
+	static const u8 cmd_vdm_go[]   = { 0x00, 0x10, 0x03, 0x42 };
+	struct i2c_client *pd = c->pd[port];
+
+	if (!pd)
+		return;
+	wake_port(pd);
+	write_port_pd(pd, cmd_vdm_mask, sizeof(cmd_vdm_mask));
+	if (allow_drp)
+		write_port_pd(pd, cmd_drp, sizeof(cmd_drp));
+	write_port_pd(pd, cmd_dp_en, sizeof(cmd_dp_en));
+	write_port_pd(pd, cmd_vdm_go, sizeof(cmd_vdm_go));
+}
+
+static void usbc_otg_disable_locked(struct np545_charger *c, enum pd_port port, bool clear_pd)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+
+	/* Strict ordering: drop 5V boost GPIO LOW before clearing S2MM005 Provider gate. */
+	if (c->otg_vbus_gpio[port])
+		gpiod_set_value_cansleep(c->otg_vbus_gpio[port], 0);
+	if (u->otg_on && clear_pd && c->pd[port]) {
+		int ret = port_set_provider(c, port, false);
+
+		if (ret && ret != -ENXIO && ret != -EREMOTEIO)
+			dev_warn_ratelimited(c->dev, "port%d S2MM005 provider OFF failed: %d\n",
+					     port, ret);
+	}
+	if (u->otg_on)
+		dev_info(c->dev, "port%d 5V OTG VBUS OFF\n", port);
+	u->otg_on = false;
+}
+
+static void usbc_otg_enable_locked(struct np545_charger *c, enum pd_port port)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	int sw, ret;
+
+	if (u->otg_on)
+		return;
+	/* Never assert OTG boost on a port currently feeding BQ25710. */
+	if (c->core.adopted && c->port == port)
+		return;
+	sw = port_switches(c, port);
+	if (sw != 0) {
+		dev_warn_ratelimited(c->dev, "port%d refusing 5V OTG: consumer switch=%d\n",
+				     port, sw);
+		return;
+	}
+	ret = port_set_provider(c, port, true);
+	if (ret) {
+		dev_warn_ratelimited(c->dev, "port%d S2MM005 provider ON failed: %d\n", port, ret);
+		return;
+	}
+	if (c->otg_vbus_gpio[port])
+		gpiod_set_value_cansleep(c->otg_vbus_gpio[port], 1);
+	u->otg_on = true;
+	dev_info(c->dev, "port%d 5V OTG VBUS ON (orient=%s)\n",
+		 port, u->flip ? "reverse" : "normal");
+}
+
+static void usbc_apply_dp_mux_locked(struct np545_charger *c, enum pd_port port)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	enum np545_mux_mode mode;
+
+	if (!u->dp_pin_selected)
+		return;
+	mode = np545_vdm_dp_pin_to_mux(u->dp_pin_selected);
+	/* Strict ordering: switch AUX + QMP Combo PHY + PS5169 BEFORE HPD rises. */
+	usbc_set_aux_switch(c, port, true, u->flip);
+	usbc_qmp_set_orientation(c, port, u->flip);
+	usbc_qmp_set_mux(c, port, mode, u->dp_pin_selected);
+	usbc_ps5169_set_mode(c, port, mode, u->flip);
+	u->mux_mode = mode;
+	u->mux_usb_reset_pending = false;
+	if (!u->dp_mux_active) {
+		usleep_range(10000, 12000);
+		u->dp_mux_active = true;
+		dev_info(c->dev, "port%d DP AltMode mux active: pin=0x%02x mode=%s orient=%s\n",
+			 port, u->dp_pin_selected, np545_mux_mode_name(mode),
+			 u->flip ? "reverse" : "normal");
+	}
+	usbc_dp_hpd_update(c, port, u->dp_want_hpd);
+}
+
+static void usbc_process_dp_status_locked(struct np545_charger *c, enum pd_port port,
+					  const u8 buf[32])
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	struct np545_dp_status st;
+
+	np545_vdm_parse_dp_status(buf, &st);
+	u->dp_want_hpd = st.connected && st.hpd_lvl;
+
+	if (st.connected && !u->dp_conf_sent && u->dp_pin_caps) {
+		u8 pin = np545_vdm_select_dp_pin(u->dp_pin_caps, st.multi_func);
+
+		if (pin) {
+			u8 cmd[] = { 0x00, 0x10, 0x03, 0x30, pin };
+
+			if (write_port_pd(c->pd[port], cmd, sizeof(cmd)) == 0) {
+				u->dp_pin_selected = pin;
+				u->dp_conf_sent = true;
+				dev_info(c->dev, "port%d sending DP_CONFIGURE pin=0x%02x mf=%d\n",
+					 port, pin, st.multi_func);
+			}
+		}
+	}
+
+	if (u->dp_mux_active) {
+		bool prev = u->dp_hpd_high;
+
+		usbc_dp_hpd_update(c, port, u->dp_want_hpd);
+		if (prev && u->dp_want_hpd && st.hpd_irq)
+			usbc_dp_hpd_pulse(c, port);
+	}
+}
+
+static void usbc_handle_vdm_locked(struct np545_charger *c, enum pd_port port,
+				   u32 vdm_irq, bool poll_fallback)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	struct i2c_client *pd = c->pd[port];
+	u8 buf[32];
+
+	if (!pd || !u->attached)
+		return;
+
+	if (vdm_irq & NP545_VDM_IRQ_DISCOVER_ID) {
+		if (read_port(pd, 0x0520, buf, sizeof(buf)) == 0) {
+			u->partner_vid = get_unaligned_le16(&buf[8]);
+			u->partner_pid = get_unaligned_le16(&buf[18]);
+		}
+	}
+
+	if ((vdm_irq & NP545_VDM_IRQ_DISCOVER_SVIDS) || (poll_fallback && !u->dp_svid_found)) {
+		if (read_port(pd, 0x0540, buf, sizeof(buf)) == 0 && np545_vdm_svid_has_dp(buf))
+			u->dp_svid_found = true;
+	}
+
+	if ((vdm_irq & NP545_VDM_IRQ_DISCOVER_MODES) ||
+	    (poll_fallback && u->dp_svid_found && !u->dp_pin_caps)) {
+		if (read_port(pd, 0x0560, buf, sizeof(buf)) == 0) {
+			u8 caps = 0;
+
+			if (np545_vdm_parse_dp_modes(buf, &caps)) {
+				static const u8 cmd_enter[] = { 0x00, 0x10, 0x03, 0x32 };
+
+				u->dp_svid_found = true;
+				u->dp_pin_caps = caps;
+				write_port_pd(pd, cmd_enter, sizeof(cmd_enter));
+				dev_info(c->dev, "port%d DP modes caps=0x%02x -> ENTER_MODE\n",
+					 port, caps);
+			}
+		}
+	}
+
+	if (vdm_irq & NP545_VDM_IRQ_ENTER_MODE) {
+		if (read_port(pd, 0x0580, buf, sizeof(buf)) == 0 &&
+		    np545_vdm_parse_enter_mode_ack(buf))
+			u->dp_mode_entered = true;
+	}
+
+	if (vdm_irq & NP545_VDM_IRQ_EXIT_MODE) {
+		if (u->dp_hpd_high)
+			usbc_dp_hpd_update(c, port, false);
+		usbc_set_aux_switch(c, port, false, u->flip);
+		np545_usbc_reset_dp_session(u);
+		u->mux_usb_reset_due_ms = clock_ms(c) + NP545_USBC_DP_MUX_RESET_MS;
+		u->mux_usb_reset_pending = true;
+	}
+
+	if ((vdm_irq & NP545_VDM_IRQ_DP_STATUS) ||
+	    (poll_fallback && u->dp_pin_caps && !u->dp_conf_sent)) {
+		if (read_port(pd, 0x0600, buf, sizeof(buf)) == 0)
+			usbc_process_dp_status_locked(c, port, buf);
+	}
+
+	if (vdm_irq & NP545_VDM_IRQ_DP_CONFIGURE) {
+		if (read_port(pd, 0x0620, buf, sizeof(buf)) == 0 && u->dp_conf_sent)
+			usbc_apply_dp_mux_locked(c, port);
+	}
+
+	if (vdm_irq & NP545_VDM_IRQ_ATTENTION) {
+		if (read_port(pd, 0x05c0, buf, sizeof(buf)) == 0)
+			usbc_process_dp_status_locked(c, port, buf);
+	}
+}
+
+static void usbc_detach_port_locked(struct np545_charger *c, enum pd_port port,
+				    bool clear_pd_provider, bool rearm_drp)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	bool was_attached = u->attached || u->otg_on || u->dp_mux_active || u->dp_hpd_high;
+
+	/* Strict DP teardown ordering: drop HPD BEFORE tearing down muxes. */
+	if (u->dp_hpd_high || u->dp_mux_active) {
+		usbc_dp_hpd_update(c, port, false);
+		u->mux_usb_reset_due_ms = clock_ms(c) + NP545_USBC_DP_MUX_RESET_MS;
+		u->mux_usb_reset_pending = true;
+	}
+	usbc_otg_disable_locked(c, port, clear_pd_provider);
+	usbc_set_aux_switch(c, port, false, false);
+	usbc_sm5504_set(c, port, false);
+	usbc_ps5169_set_mode(c, port, NP545_MUX_SAFE, false);
+	usbc_qmp_set_mux(c, port, NP545_MUX_USB3, 0);
+	u->mux_mode = NP545_MUX_SAFE;
+	u->attached = false;
+	u->is_source = false;
+	u->is_dfp = false;
+	u->attach_ms = 0;
+	np545_usbc_reset_dp_session(u);
+	if (was_attached && rearm_drp)
+		usbc_arm_s2mm005(c, port, true);
+}
+
+static void usbc_reconcile_port_locked(struct np545_charger *c, enum pd_port port,
+				       const u8 *ack_status)
+{
+	struct np545_usbc_port_state *u = &c->usbc[port];
+	struct i2c_client *pd = c->pd[port];
+	u8 d1[4] = {}, d2[4] = {};
+	u32 s1 = 0, s2 = 0;
+	int r1, r2;
+	enum np545_usbc_role role;
+	u64 now = clock_ms(c);
+
+	if (!c->usbc_enabled || !pd)
+		return;
+
+	r1 = read_port(pd, 0x20, d1, sizeof(d1));
+	r2 = read_port(pd, 0x20, d2, sizeof(d2));
+	if (!r1)
+		s1 = get_unaligned_le32(d1);
+	if (!r2)
+		s2 = get_unaligned_le32(d2);
+
+	role = np545_usbc_classify_pair(r1, s1, r2, s2);
+	if (role == NP545_USBC_UNSTABLE) {
+		if (u->mux_usb_reset_pending && now >= u->mux_usb_reset_due_ms) {
+			usbc_qmp_set_mux(c, port, NP545_MUX_USB3, 0);
+			u->mux_usb_reset_pending = false;
+		}
+		return;
+	}
+
+	u->role = role;
+	u->last_state = (r2 == 0) ? s2 : 0;
+
+	if (role == NP545_USBC_FAULT) {
+		dev_warn_ratelimited(c->dev, "port%d S2MM005 fault state=0x%08x; disabling OTG/DP\n",
+				     port, u->last_state);
+		usbc_detach_port_locked(c, port, true, false);
+		return;
+	}
+
+	if (role == NP545_USBC_DETACHED) {
+		bool was_attached = u->attached || u->otg_on || u->dp_mux_active || u->dp_hpd_high;
+
+		if (was_attached || c->usbc_resync)
+			usbc_detach_port_locked(c, port, true, was_attached);
+		else if (u->mux_usb_reset_pending && now >= u->mux_usb_reset_due_ms) {
+			usbc_qmp_set_mux(c, port, NP545_MUX_USB3, 0);
+			u->mux_usb_reset_pending = false;
+		}
+		return;
+	}
+
+	/* Attached (SINK or SOURCE_OTG). */
+	{
+		bool fresh_attach = !u->attached;
+		bool new_flip = u->flip;
+		bool new_source = (role == NP545_USBC_SOURCE_OTG);
+		bool new_dfp = !!(s2 & NP545_USBC_STATE_DFP);
+		bool orient_changed;
+
+		if (c->cc_dir_gpio[port]) {
+			int v = gpiod_get_value_cansleep(c->cc_dir_gpio[port]);
+
+			if (v >= 0)
+				new_flip = (v != 0);
+		}
+		orient_changed = (new_flip != u->flip);
+		u->attached = true;
+		u->is_source = new_source;
+		u->is_dfp = new_dfp;
+		u->flip = new_flip;
+		if (fresh_attach) {
+			u->attach_ms = now;
+			np545_usbc_reset_dp_session(u);
+			dev_info(c->dev, "port%d attached role=%s dfp=%d orient=%s state=0x%08x\n",
+				 port, np545_usbc_role_name(role), new_dfp,
+				 new_flip ? "reverse" : "normal", s2);
+		}
+
+		/* Ensure strict power role exclusivity before switching data muxes. */
+		if (!new_source && u->otg_on)
+			usbc_otg_disable_locked(c, port, true);
+
+		/* USB2 MUIC closed on any active Type-C connection. */
+		usbc_sm5504_set(c, port, true);
+
+		/* Configure orientation + USB3 mux unless DP AltMode already owns the lanes. */
+		if (!u->dp_mux_active) {
+			if (fresh_attach || orient_changed || c->usbc_resync ||
+			    u->mux_mode != NP545_MUX_USB3 || u->mux_usb_reset_pending) {
+				usbc_set_aux_switch(c, port, false, new_flip);
+				usbc_qmp_set_orientation(c, port, new_flip);
+				usbc_qmp_set_mux(c, port, NP545_MUX_USB3, 0);
+				usbc_ps5169_set_mode(c, port, NP545_MUX_USB3, new_flip);
+				u->mux_mode = NP545_MUX_USB3;
+				u->mux_usb_reset_pending = false;
+			}
+		} else if (orient_changed || c->usbc_resync) {
+			usbc_apply_dp_mux_locked(c, port);
+		}
+
+		/* Enable 5V VBUS OTG boost for passive Source connections. */
+		if (new_source)
+			usbc_otg_enable_locked(c, port);
+
+		/* Process VDM IRQ notifications or one-shot boot/attach poll fallback. */
+		if (ack_status) {
+			u32 vdm_irq = get_unaligned_le32(&ack_status[0x14]);
+			u32 ext_irq = get_unaligned_le32(&ack_status[0x18]);
+
+			if (vdm_irq || (ext_irq & BIT(4)))
+				usbc_handle_vdm_locked(c, port, vdm_irq, false);
+		} else if (new_dfp && !u->vdm_polled && u->attach_ms &&
+			   now - u->attach_ms >= 500) {
+			u->vdm_polled = true;
+			usbc_handle_vdm_locked(c, port, 0, true);
+		}
+	}
 }
 
 static int port_read_pd(struct np545_charger *c, enum pd_port port, struct nc_pd *pd)
@@ -622,25 +1241,51 @@ static void adc_poll(struct np545_charger *c)
 }
 
 #if IS_ENABLED(CONFIG_TYPEC)
-static void typec_snapshot_locked(struct np545_charger *c, bool attached[2], bool pd[2])
+struct tc_snap {
+	bool attached[2];
+	bool pd[2];
+	bool source[2];
+	bool dfp[2];
+	bool flip[2];
+	bool dp_active[2];
+	u32 dp_vdo[2];
+};
+
+static void typec_snapshot_locked(struct np545_charger *c, struct tc_snap *s)
 {
 	enum pd_port peer = c->port == IC10 ? IC19 : IC10;
+	int p;
 
-	attached[0] = attached[1] = false;
-	pd[0] = pd[1] = false;
+	memset(s, 0, sizeof(*s));
 	if (c->suspended || c->removing)
 		return;
 	if (c->core.adopted && c->core.valid) {
-		attached[c->port] = true;
-		pd[c->port] = c->core.pd.ready;
+		s->attached[c->port] = true;
+		s->pd[c->port] = c->core.pd.ready;
 	}
 	if (dual_port && c->peer_attached) {
-		attached[peer] = true;
-		pd[peer] = c->peer_pd_ready;
+		s->attached[peer] = true;
+		s->pd[peer] = c->peer_pd_ready;
+	}
+	if (c->usbc_enabled) {
+		for (p = IC10; p <= IC19; p++) {
+			const struct np545_usbc_port_state *u = &c->usbc[p];
+
+			if (!u->attached)
+				continue;
+			s->attached[p] = true;
+			s->source[p] = u->is_source;
+			s->dfp[p] = u->is_dfp;
+			s->flip[p] = u->flip;
+			if (u->dp_svid_found && u->dp_pin_caps) {
+				s->dp_active[p] = true;
+				s->dp_vdo[p] = ((u32)u->dp_pin_caps << 8) | 0x45U;
+			}
+		}
 	}
 }
 
-static void typec_sync(struct np545_charger *c, const bool attached[2], const bool pd[2])
+static void typec_sync(struct np545_charger *c, const struct tc_snap *s)
 {
 	int p;
 
@@ -648,34 +1293,76 @@ static void typec_sync(struct np545_charger *c, const bool attached[2], const bo
 	for (p = IC10; p <= IC19; p++) {
 		if (!c->tc_port[p])
 			continue;
-		if (attached[p] == c->tc_attached[p] && pd[p] == c->tc_pd[p])
+		if (s->attached[p] == c->tc_attached[p] &&
+		    s->pd[p] == c->tc_pd[p] &&
+		    s->source[p] == c->tc_source[p] &&
+		    s->dfp[p] == c->tc_dfp[p] &&
+		    s->flip[p] == c->tc_flip[p] &&
+		    s->dp_active[p] == c->tc_dp_active[p] &&
+		    s->dp_vdo[p] == c->tc_dp_vdo[p])
 			continue;
-		if (attached[p]) {
-			typec_set_pwr_role(c->tc_port[p], TYPEC_SINK);
-			typec_set_data_role(c->tc_port[p], TYPEC_DEVICE);
+		if (s->attached[p]) {
+			typec_set_pwr_role(c->tc_port[p],
+					   s->source[p] ? TYPEC_SOURCE : TYPEC_SINK);
+			typec_set_data_role(c->tc_port[p],
+					    s->dfp[p] ? TYPEC_HOST : TYPEC_DEVICE);
+			if (c->usbc_enabled)
+				typec_set_orientation(c->tc_port[p],
+						      s->flip[p] ? TYPEC_ORIENTATION_REVERSE :
+								   TYPEC_ORIENTATION_NORMAL);
 			typec_set_pwr_opmode(c->tc_port[p],
-					     pd[p] ? TYPEC_PWR_MODE_PD : TYPEC_PWR_MODE_USB);
-			if (c->tc_partner[p] && pd[p] != c->tc_pd[p]) {
+					     s->pd[p] ? TYPEC_PWR_MODE_PD : TYPEC_PWR_MODE_USB);
+			if (c->tc_partner[p] && s->pd[p] != c->tc_pd[p]) {
+				if (c->tc_dp_altmode[p]) {
+					typec_unregister_altmode(c->tc_dp_altmode[p]);
+					c->tc_dp_altmode[p] = NULL;
+				}
 				typec_unregister_partner(c->tc_partner[p]);
 				c->tc_partner[p] = NULL;
 			}
 			if (!c->tc_partner[p]) {
-				struct typec_partner_desc desc = { .usb_pd = pd[p] };
+				struct typec_partner_desc desc = { .usb_pd = s->pd[p] };
 				struct typec_partner *partner;
 
 				partner = typec_register_partner(c->tc_port[p], &desc);
 				if (!IS_ERR(partner))
 					c->tc_partner[p] = partner;
 			}
+			if (c->tc_partner[p] && s->dp_active[p] && !c->tc_dp_altmode[p]) {
+				struct typec_altmode_desc alt_desc = {
+					.svid = USB_TYPEC_DP_SID,
+					.mode = USB_TYPEC_DP_MODE,
+					.vdo = s->dp_vdo[p],
+				};
+				struct typec_altmode *alt;
+
+				alt = typec_partner_register_altmode(c->tc_partner[p], &alt_desc);
+				if (!IS_ERR(alt))
+					c->tc_dp_altmode[p] = alt;
+			} else if (!s->dp_active[p] && c->tc_dp_altmode[p]) {
+				typec_unregister_altmode(c->tc_dp_altmode[p]);
+				c->tc_dp_altmode[p] = NULL;
+			}
 		} else {
+			if (c->tc_dp_altmode[p]) {
+				typec_unregister_altmode(c->tc_dp_altmode[p]);
+				c->tc_dp_altmode[p] = NULL;
+			}
 			if (c->tc_partner[p]) {
 				typec_unregister_partner(c->tc_partner[p]);
 				c->tc_partner[p] = NULL;
 			}
+			if (c->usbc_enabled)
+				typec_set_orientation(c->tc_port[p], TYPEC_ORIENTATION_NONE);
 			typec_set_pwr_opmode(c->tc_port[p], TYPEC_PWR_MODE_USB);
 		}
-		c->tc_attached[p] = attached[p];
-		c->tc_pd[p] = pd[p];
+		c->tc_attached[p] = s->attached[p];
+		c->tc_pd[p] = s->pd[p];
+		c->tc_source[p] = s->source[p];
+		c->tc_dfp[p] = s->dfp[p];
+		c->tc_flip[p] = s->flip[p];
+		c->tc_dp_active[p] = s->dp_active[p];
+		c->tc_dp_vdo[p] = s->dp_vdo[p];
 	}
 	mutex_unlock(&c->tc_lock);
 }
@@ -687,6 +1374,10 @@ static void typec_cleanup(void *data)
 
 	mutex_lock(&c->tc_lock);
 	for (p = IC10; p <= IC19; p++) {
+		if (c->tc_dp_altmode[p]) {
+			typec_unregister_altmode(c->tc_dp_altmode[p]);
+			c->tc_dp_altmode[p] = NULL;
+		}
 		if (c->tc_partner[p]) {
 			typec_unregister_partner(c->tc_partner[p]);
 			c->tc_partner[p] = NULL;
@@ -697,19 +1388,17 @@ static void typec_cleanup(void *data)
 		}
 		c->tc_attached[p] = false;
 		c->tc_pd[p] = false;
+		c->tc_source[p] = false;
+		c->tc_dfp[p] = false;
+		c->tc_flip[p] = false;
+		c->tc_dp_active[p] = false;
+		c->tc_dp_vdo[p] = 0;
 	}
 	mutex_unlock(&c->tc_lock);
 }
 
 static int typec_init(struct np545_charger *c)
 {
-	struct typec_capability cap = {
-		.type = TYPEC_PORT_SNK,
-		.data = TYPEC_PORT_UFP,
-		.revision = USB_TYPEC_REV_1_2,
-		.pd_revision = 0x0300,
-		.prefer_role = TYPEC_NO_PREFERRED_ROLE,
-	};
 	int p, count = dual_port ? 2 : 1, ret;
 
 	mutex_init(&c->tc_lock);
@@ -717,6 +1406,16 @@ static int typec_init(struct np545_charger *c)
 	if (ret)
 		return ret;
 	for (p = 0; p < count; p++) {
+		struct typec_capability cap = {
+			.type = c->usbc_enabled ? TYPEC_PORT_DRP : TYPEC_PORT_SNK,
+			.data = c->usbc_enabled ? TYPEC_PORT_DRD : TYPEC_PORT_UFP,
+			.revision = USB_TYPEC_REV_1_2,
+			.pd_revision = 0x0300,
+			.prefer_role = TYPEC_NO_PREFERRED_ROLE,
+			.orientation_aware = c->usbc_enabled,
+			.fwnode = c->tc_conn_np[p] ? of_fwnode_handle(c->tc_conn_np[p]) : NULL,
+		};
+
 		c->tc_port[p] = typec_register_port(c->dev, &cap);
 		if (IS_ERR(c->tc_port[p])) {
 			ret = PTR_ERR(c->tc_port[p]);
@@ -727,12 +1426,9 @@ static int typec_init(struct np545_charger *c)
 	return 0;
 }
 #else
-static void typec_snapshot_locked(struct np545_charger *c, bool attached[2], bool pd[2])
-{
-	attached[0] = attached[1] = false;
-	pd[0] = pd[1] = false;
-}
-static void typec_sync(struct np545_charger *c, const bool attached[2], const bool pd[2]) {}
+struct tc_snap { int unused; };
+static void typec_snapshot_locked(struct np545_charger *c, struct tc_snap *s) {}
+static void typec_sync(struct np545_charger *c, const struct tc_snap *s) {}
 static void typec_cleanup(void *data) {}
 static int typec_init(struct np545_charger *c) { return 0; }
 #endif
@@ -906,6 +1602,29 @@ static void leds_sync(struct np545_charger *c, u8 chg, u8 full, u8 idle)
 	mutex_unlock(&c->led_lock);
 }
 
+static void leds_quiesce(struct np545_charger *c)
+{
+	int i;
+
+	mutex_lock(&c->led_lock);
+	if (c->leds_registered) {
+		WRITE_ONCE(c->led_chg_state, NC_LED_OFF);
+		WRITE_ONCE(c->led_full_state, NC_LED_OFF);
+		WRITE_ONCE(c->led_idle_state, NC_LED_OFF);
+		led_trigger_event(&c->trig_charging, LED_OFF);
+		led_trigger_event(&c->trig_full, LED_OFF);
+		led_trigger_event(&c->trig_idle, LED_OFF);
+		for (i = 0; i < 3; i++) {
+			if (c->led_cdev[i])
+				flush_work(&c->led_cdev[i]->set_brightness_work);
+		}
+		c->led_chg_applied = NC_LED_OFF;
+		c->led_full_applied = NC_LED_OFF;
+		c->led_idle_applied = NC_LED_OFF;
+	}
+	mutex_unlock(&c->led_lock);
+}
+
 static void leds_cleanup(void *data)
 {
 	struct np545_charger *c = data;
@@ -977,6 +1696,7 @@ static void leds_snapshot_locked(struct np545_charger *c, u8 *chg, u8 *full, u8 
 	*idle = NC_LED_OFF;
 }
 static void leds_sync(struct np545_charger *c, u8 chg, u8 full, u8 idle) {}
+static void leds_quiesce(struct np545_charger *c) {}
 static void leds_cleanup(void *data) {}
 static int leds_init(struct np545_charger *c) { return 0; }
 #endif
@@ -992,11 +1712,26 @@ static void log_link_failure_locked(struct np545_charger *c, const char *where)
 		 f->ac_present, f->switches, f->battery_ma);
 }
 
+static void log_stale_failure_locked(struct np545_charger *c, const char *where)
+{
+	const struct nc_stale_failure *s = &c->core.stale_failure;
+
+	if (c->core.state != NC_FAULT || c->core.fault != -ESTALE || !s->check)
+		return;
+	dev_warn(c->dev, "%s stale failure: %s opt=0x%04x/0x%04x v=%d/%d host=0x%04x/0x%04x dpm=0x%04x target=%d/%d pdo=0x%08x/0x%08x pd=%dmV/%dmA idx=%d/%d\n",
+		 where, s->check,
+		 s->opt, s->exp_opt, s->voltage, s->exp_voltage,
+		 s->host, s->exp_host, s->dpm, s->target, s->exp_target,
+		 s->pd_pdo, s->exp_pdo, s->pd_mv, s->pd_ma,
+		 s->wanted_index, s->exp_wanted_index);
+}
+
 static void poll(struct work_struct *work)
 {
 	struct np545_charger *c = container_of(to_delayed_work(work), struct np545_charger, work);
 	enum nc_state before;
-	bool attached[2], pd[2], sync = false;
+	struct tc_snap snap;
+	bool sync = false;
 	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	int ret;
 
@@ -1006,13 +1741,20 @@ static void poll(struct work_struct *work)
 	before = c->core.state;
 	ret = awake_step(c, false);
 	adc_poll(c);
+	if (c->usbc_enabled) {
+		usbc_reconcile_port_locked(c, IC10, NULL);
+		if (dual_port)
+			usbc_reconcile_port_locked(c, IC19, NULL);
+		c->usbc_resync = false;
+	}
 	if (before != c->core.state) {
 		dev_info(c->dev, "%s target=%d mA input=%d mV error=%d stop=%d\n",
 			 nc_state_name(c->core.state), c->core.target, c->core.pd.mv,
 			 ret, c->core.stop_error);
 		log_link_failure_locked(c, "awake");
+		log_stale_failure_locked(c, "awake");
 	}
-	typec_snapshot_locked(c, attached, pd);
+	typec_snapshot_locked(c, &snap);
 	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	sync = true;
 	power_supply_changed(c->supply);
@@ -1020,14 +1762,16 @@ static void poll(struct work_struct *work)
 out:
 	mutex_unlock(&c->lock);
 	if (sync) {
-		typec_sync(c, attached, pd);
+		typec_sync(c, &snap);
 		leds_sync(c, led_chg, led_full, led_idle);
 	}
 }
 static irqreturn_t event_irq(int irq, void *data)
 {
 	struct np545_charger *c = data;
-	bool detached = false, attached[2], pd[2], sync = false;
+	struct tc_snap snap;
+	bool detached = false, sync = false, have_ack = false;
+	u8 ack_status[48];
 	u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
 	u64 now = clock_ms(c);
 	enum pd_port port = irq == c->irq[IC19] ? IC19 : IC10;
@@ -1063,7 +1807,13 @@ static irqreturn_t event_irq(int irq, void *data)
 		c->irq_window = now;
 		c->irq_count = 0;
 	}
+	c->core.ack_valid = false;
 	ret = ++c->irq_count >= 64 ? -EOVERFLOW : ack_port(c, port, &detached);
+	if (!ret && c->core.ack_valid) {
+		memcpy(ack_status, c->core.ack_status, sizeof(ack_status));
+		c->core.ack_valid = false;
+		have_ack = true;
+	}
 	if (ret && c->port != port) {
 		dev_warn_ratelimited(c->dev, "inactive IC%d interrupt failed: %d\n", port == IC19 ? 19 : 10, ret);
 		/* Re-evaluate both roles; the shared-input interlock still applies. */
@@ -1075,10 +1825,18 @@ static irqreturn_t event_irq(int irq, void *data)
 		c->core.valid = false;
 		dev_err_ratelimited(c->dev, "PD interrupt failed: %d stop=%d\n", ret, c->core.stop_error);
 		log_link_failure_locked(c, "irq");
+		log_stale_failure_locked(c, "irq");
 	} else {
+		enum nc_state before = c->core.state;
 		awake_step(c, detached);
+		if (before != c->core.state) {
+			log_link_failure_locked(c, "irq");
+			log_stale_failure_locked(c, "irq");
+		}
 	}
-	typec_snapshot_locked(c, attached, pd);
+	if (c->usbc_enabled)
+		usbc_reconcile_port_locked(c, port, have_ack ? ack_status : NULL);
+	typec_snapshot_locked(c, &snap);
 	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	sync = true;
 	mod_delayed_work(system_freezable_wq, &c->work, HZ);
@@ -1086,7 +1844,7 @@ static irqreturn_t event_irq(int irq, void *data)
 out:
 	mutex_unlock(&c->lock);
 	if (sync) {
-		typec_sync(c, attached, pd);
+		typec_sync(c, &snap);
 		leds_sync(c, led_chg, led_full, led_idle);
 	}
 	return IRQ_HANDLED;
@@ -1350,6 +2108,23 @@ static ssize_t link_failure_show(struct device *dev, struct device_attribute *at
 			  f.check, f.stamp_ms, f.pd_state, f.expected_mv, f.observed_mv,
 			  f.ac_present, f.switches, f.battery_ma);
 }
+static ssize_t stale_failure_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+	struct nc_stale_failure s;
+
+	mutex_lock(&c->lock);
+	s = c->core.stale_failure;
+	mutex_unlock(&c->lock);
+	if (!s.check)
+		return sysfs_emit(buf, "none\n");
+	return sysfs_emit(buf, "%s at_ms=%llu opt=0x%04x/0x%04x v=%d/%d host=0x%04x/0x%04x dpm=0x%04x target=%d/%d pdo=0x%08x/0x%08x pd=%dmV/%dmA idx=%d/%d\n",
+			  s.check, s.stamp_ms,
+			  s.opt, s.exp_opt, s.voltage, s.exp_voltage,
+			  s.host, s.exp_host, s.dpm, s.target, s.exp_target,
+			  s.pd_pdo, s.exp_pdo, s.pd_mv, s.pd_ma,
+			  s.wanted_index, s.exp_wanted_index);
+}
 static ssize_t active_port_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct np545_charger *c = dev_get_drvdata(dev);
@@ -1375,15 +2150,43 @@ static ssize_t battery_guard_show(struct device *dev, struct device_attribute *a
 			  g.mfr >= 0 ? (unsigned int)g.mfr : 0xffffU,
 			  g.aux >= 0 ? (unsigned int)g.aux : 0xffffU);
 }
+static ssize_t usbc_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct np545_charger *c = dev_get_drvdata(dev);
+	int p, len = 0, count = dual_port ? 2 : 1;
+
+	mutex_lock(&c->lock);
+	if (!c->usbc_enabled) {
+		mutex_unlock(&c->lock);
+		return sysfs_emit(buf, "disabled\n");
+	}
+	for (p = 0; p < count; p++) {
+		const struct np545_usbc_port_state *u = &c->usbc[p];
+
+		len += sysfs_emit_at(buf, len,
+			"port%d state=0x%08x role=%s data=%s orient=%s otg_vbus=%d sm5504=0x%02x ps5169=0x%02x mux=%s dp_caps=0x%02x dp_pin=0x%02x hpd=%d\n",
+			p, u->last_state, np545_usbc_role_name(u->role),
+			u->attached ? (u->is_dfp ? "dfp" : "ufp") : "none",
+			u->attached ? (u->flip ? "reverse" : "normal") : "none",
+			u->otg_on ? 1 : 0, u->sm5504_reg13, u->ps5169_reg40,
+			np545_mux_mode_name(u->mux_mode),
+			u->dp_pin_caps, u->dp_pin_selected, u->dp_hpd_high ? 1 : 0);
+	}
+	mutex_unlock(&c->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(usbc_status);
 static DEVICE_ATTR_RO(battery_guard);
 static DEVICE_ATTR_RO(active_port);
 static DEVICE_ATTR_RO(link_failure);
+static DEVICE_ATTR_RO(stale_failure);
 static DEVICE_ATTR_RO(pd_observation);
 static DEVICE_ATTR_RO(control_state);
 static struct attribute *attributes_attrs[] = {
 	&dev_attr_active_port.attr, &dev_attr_battery_guard.attr,
 	&dev_attr_control_state.attr, &dev_attr_pd_observation.attr,
-	&dev_attr_link_failure.attr, NULL,
+	&dev_attr_link_failure.attr, &dev_attr_stale_failure.attr,
+	&dev_attr_usbc_status.attr, NULL,
 };
 ATTRIBUTE_GROUPS(attributes);
 
@@ -1424,17 +2227,237 @@ static struct i2c_client *claim(struct device *dev, const char *path, int addres
 		return ERR_PTR(ret);
 	return client;
 }
+#if IS_ENABLED(CONFIG_TYPEC)
+static void usbc_release_typec_handles(void *data)
+{
+	struct np545_charger *c = data;
+	int p;
+
+	for (p = IC10; p <= IC19; p++) {
+		if (c->tc_mux[p]) {
+			typec_mux_put(c->tc_mux[p]);
+			c->tc_mux[p] = NULL;
+		}
+		if (c->tc_sw[p]) {
+			typec_switch_put(c->tc_sw[p]);
+			c->tc_sw[p] = NULL;
+		}
+		if (c->tc_conn_np[p]) {
+			of_node_put(c->tc_conn_np[p]);
+			c->tc_conn_np[p] = NULL;
+		}
+	}
+}
+#endif
+
+static struct i2c_client *claim_if_available(struct device *dev, const char *path, int address)
+{
+	struct device_node *node = of_find_node_by_path(path);
+	bool avail;
+
+	if (!node)
+		return NULL;
+	avail = of_device_is_available(node);
+	of_node_put(node);
+	if (!avail)
+		return NULL;
+	return claim(dev, path, address);
+}
+
+static void usbc_release_hpd_symbols(void *data)
+{
+	struct np545_charger *c = data;
+
+	if (c->dp_hpd_set) {
+		c->dp_hpd_set(0, false);
+		c->dp_hpd_set(1, false);
+		symbol_put(np545_dp_hpd_set);
+		c->dp_hpd_set = NULL;
+	}
+	if (c->dp_hpd_irq) {
+		symbol_put(np545_dp_hpd_irq);
+		c->dp_hpd_irq = NULL;
+	}
+}
+
+static void usbc_stop_action(void *data)
+{
+	struct np545_charger *c = data;
+	int p, count = dual_port ? 2 : 1;
+	bool do_usbc = false;
+
+	mutex_lock(&c->lock);
+	if (c->usbc_enabled) {
+		c->usbc_enabled = false;
+		do_usbc = true;
+	}
+	mutex_unlock(&c->lock);
+	if (!do_usbc)
+		return;
+	cancel_delayed_work_sync(&c->work);
+	mutex_lock(&c->lock);
+	for (p = 0; p < count; p++)
+		usbc_detach_port_locked(c, p, true, false);
+	mutex_unlock(&c->lock);
+}
+
+static int usbc_init(struct np545_charger *c)
+{
+	struct device *dev = c->dev;
+	struct device_node *usbc_np = of_find_node_by_path("/np545-usbc");
+	struct gpio_desc *gd;
+	struct i2c_client *cl;
+	int p, count = dual_port ? 2 : 1, ret;
+
+	if (!usbc_np)
+		return 0;
+	of_node_put(usbc_np);
+#if IS_ENABLED(CONFIG_TYPEC)
+	c->dp_mux_alt.svid = USB_TYPEC_DP_SID;
+	c->dp_mux_alt.mode = USB_TYPEC_DP_MODE;
+#endif
+
+	ret = devm_add_action_or_reset(dev, usbc_release_hpd_symbols, c);
+	if (ret)
+		return ret;
+	c->dp_hpd_set = symbol_get(np545_dp_hpd_set);
+	c->dp_hpd_irq = symbol_get(np545_dp_hpd_irq);
+
+	/* Claim TLMM GPIOs for CC orientation, 5V OTG boost, USB2 enable, and DP AUX mux. */
+	gd = devm_gpiod_get(dev, "p0-cc-dir", GPIOD_IN);
+	if (IS_ERR(gd))
+		return dev_err_probe(dev, PTR_ERR(gd), "GPIO38 unavailable\n");
+	c->cc_dir_gpio[IC10] = gd;
+	gd = devm_gpiod_get(dev, "p0-otg-vbus", GPIOD_OUT_LOW);
+	if (IS_ERR(gd))
+		return dev_err_probe(dev, PTR_ERR(gd), "GPIO13 unavailable\n");
+	c->otg_vbus_gpio[IC10] = gd;
+	gd = devm_gpiod_get(dev, "p0-usb2-en", GPIOD_OUT_HIGH);
+	if (IS_ERR(gd))
+		return dev_err_probe(dev, PTR_ERR(gd), "GPIO134 unavailable\n");
+	c->usb2_en_gpio = gd;
+	gd = devm_gpiod_get(dev, "p0-aux-oe", GPIOD_OUT_HIGH);
+	if (IS_ERR(gd))
+		return dev_err_probe(dev, PTR_ERR(gd), "GPIO188 unavailable\n");
+	c->aux_oe_gpio[IC10] = gd;
+	gd = devm_gpiod_get(dev, "p0-aux-sel", GPIOD_OUT_LOW);
+	if (IS_ERR(gd))
+		return dev_err_probe(dev, PTR_ERR(gd), "GPIO187 unavailable\n");
+	c->aux_sel_gpio[IC10] = gd;
+
+	if (dual_port) {
+		gd = devm_gpiod_get(dev, "p1-cc-dir", GPIOD_IN);
+		if (IS_ERR(gd))
+			return dev_err_probe(dev, PTR_ERR(gd), "GPIO58 unavailable\n");
+		c->cc_dir_gpio[IC19] = gd;
+		gd = devm_gpiod_get(dev, "p1-otg-vbus", GPIOD_OUT_LOW);
+		if (IS_ERR(gd))
+			return dev_err_probe(dev, PTR_ERR(gd), "GPIO14 unavailable\n");
+		c->otg_vbus_gpio[IC19] = gd;
+		gd = devm_gpiod_get(dev, "p1-aux-oe", GPIOD_OUT_HIGH);
+		if (IS_ERR(gd))
+			return dev_err_probe(dev, PTR_ERR(gd), "GPIO186 unavailable\n");
+		c->aux_oe_gpio[IC19] = gd;
+		gd = devm_gpiod_get(dev, "p1-aux-sel", GPIOD_OUT_LOW);
+		if (IS_ERR(gd))
+			return dev_err_probe(dev, PTR_ERR(gd), "GPIO27 unavailable\n");
+		c->aux_sel_gpio[IC19] = gd;
+	}
+
+	/* Claim SM5504 USB2 MUICs and Parade PS5169 USB3/DP redrivers. */
+	cl = claim_if_available(dev, "/soc@0/geniqup@ac0000/i2c@a84000", 0x14);
+	if (IS_ERR(cl))
+		return dev_err_probe(dev, PTR_ERR(cl), "Port 0 SM5504 unavailable\n");
+	c->sm5504[IC10] = cl;
+	cl = claim_if_available(dev, "/soc@0/geniqup@cc0000/i2c@c90000", 0x28);
+	if (IS_ERR(cl))
+		return dev_err_probe(dev, PTR_ERR(cl), "Port 0 PS5169 unavailable\n");
+	c->ps5169[IC10] = cl;
+
+	if (dual_port) {
+		cl = claim_if_available(dev, "/soc@0/geniqup@cc0000/i2c@c84000", 0x14);
+		if (IS_ERR(cl))
+			return dev_err_probe(dev, PTR_ERR(cl), "Port 1 SM5504 unavailable\n");
+		c->sm5504[IC19] = cl;
+		cl = claim_if_available(dev, "/soc@0/geniqup@ac0000/i2c@a8c000", 0x30);
+		if (IS_ERR(cl))
+			return dev_err_probe(dev, PTR_ERR(cl), "Port 1 PS5169 unavailable\n");
+		c->ps5169[IC19] = cl;
+	}
+
+#if IS_ENABLED(CONFIG_TYPEC)
+	ret = devm_add_action_or_reset(dev, usbc_release_typec_handles, c);
+	if (ret)
+		return ret;
+	for (p = 0; p < count; p++) {
+		const char *cpath = p == 0 ? "/np545-usbc/connector@0" : "/np545-usbc/connector@1";
+		struct device_node *np = of_find_node_by_path(cpath);
+		struct typec_switch *sw;
+		struct typec_mux *mux;
+
+		if (!np)
+			continue;
+		c->tc_conn_np[p] = np;
+
+		sw = fwnode_typec_switch_get(of_fwnode_handle(np));
+		if (IS_ERR(sw))
+			return dev_err_probe(dev, PTR_ERR(sw), "port%d typec switch unavailable\n", p);
+		c->tc_sw[p] = sw;
+
+		mux = fwnode_typec_mux_get(of_fwnode_handle(np));
+		if (IS_ERR(mux))
+			return dev_err_probe(dev, PTR_ERR(mux), "port%d typec mux unavailable\n", p);
+		c->tc_mux[p] = mux;
+	}
+#endif
+
+	mutex_lock(&c->lock);
+	c->usbc_enabled = true;
+	c->usbc_resync = true;
+	mutex_unlock(&c->lock);
+
+	ret = devm_add_action_or_reset(dev, usbc_stop_action, c);
+	if (ret)
+		return ret;
+
+	for (p = 0; p < count; p++) {
+		usbc_sm5504_init(c, p);
+		usbc_ps5169_tune(c, p);
+	}
+	dev_info(dev, "USB-C mux/OTG/DP active (ports=%d hpd_bridge=%d)\n",
+		 count, c->dp_hpd_set != NULL);
+	return 0;
+}
+
 static void stop_action(void *data)
 {
 	struct np545_charger *c = data;
-	int ret;
+	int ret = 0, p, count = dual_port ? 2 : 1;
+	bool do_stop = false, do_usbc = false;
+
 	mutex_lock(&c->lock);
 	c->removing = true;
+	if (!c->stopped) {
+		c->stopped = true;
+		do_stop = true;
+	}
+	if (c->usbc_enabled) {
+		c->usbc_enabled = false;
+		do_usbc = true;
+	}
 	mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
+	if (!do_stop && !do_usbc)
+		return;
 	mutex_lock(&c->lock);
-	adc_disable(c, true);
-	ret = nc_stop(&c->core);
+	if (do_usbc) {
+		for (p = 0; p < count; p++)
+			usbc_detach_port_locked(c, p, true, false);
+	}
+	if (do_stop) {
+		adc_disable(c, true);
+		ret = nc_stop(&c->core);
+	}
 	mutex_unlock(&c->lock);
 	if (ret)
 		dev_err(c->dev, "charge stop could not be verified: %d; watchdog remains enabled\n", ret);
@@ -1557,6 +2580,13 @@ static bool input_attached_irq(void *data, int irq, bool rtc_armed)
 
 	mutex_lock(&c->lock);
 	c->port = irq == c->irq[IC19] ? IC19 : IC10;
+	if (c->usbc_enabled && c->usbc[c->port].otg_on) {
+		u8 d[4] = {};
+
+		if (read_port(c->pd[c->port], 0x20, d, sizeof(d)) != 0 ||
+		    !(get_unaligned_le32(d) & NP545_USBC_STATE_ATTACHED))
+			usbc_otg_disable_locked(c, c->port, true);
+	}
 	ret = nc_sleep_attach(&c->core, rtc_armed, pm_wakeup_pending);
 	dev_info(c->dev, "sleep input: GPIO%d %s input=%d mV target=%d mA actual=%d mA error=%d stop=%d\n",
 		 c->port == IC19 ? 119 : 101, nc_state_name(c->core.state), c->core.pd.mv, c->core.target,
@@ -1679,12 +2709,24 @@ static bool maintenance_again(void *data)
 	if (c->test_cycles == 1)
 		dev_info(c->dev, "single-cycle test: RTC wake accepted, sampling charger\n");
 	ret = nc_sleep_poll(&c->core);
+#ifdef S2IDLE_MAINTENANCE_INPUT_WAKE
+	/* Multi-port chargers can re-advertise Source_Capabilities during sleep.
+	 * Safely re-adopt the new contract at zero current inside the bounded
+	 * sleep attach loop instead of latching a fault or waking the host.
+	 */
+	if (ret == -EAGAIN && !c->core.fault && c->core.state == NC_NEGOTIATING) {
+		dev_info(c->dev, "sleep maintenance %u: PD contract changed (%d mV / %d mA), re-adopting\n",
+			 c->maintenance_cycles + 1, c->core.pd.mv, c->core.pd.ma);
+		ret = nc_sleep_attach(&c->core, true, pm_wakeup_pending);
+	}
+#endif
 	c->maintenance_cycles++;
 	dev_info(c->dev, "sleep maintenance %u: %s input=%d mV target=%d mA actual=%d mA temp=%d error=%d stop=%d voltage=%d mV\n",
 		 c->maintenance_cycles, nc_state_name(c->core.state), c->core.pd.mv,
 		 c->core.target, c->core.sample.current_ma, c->core.sample.temp,
 		 ret, c->core.stop_error, c->core.voltage);
 	log_link_failure_locked(c, "sleep");
+	log_stale_failure_locked(c, "sleep");
 	repeat = !ret && (!c->test_cycles || c->maintenance_cycles < c->test_cycles);
 	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);
@@ -1794,6 +2836,8 @@ static int probe(struct platform_device *pdev)
 	c->bat_ext_registered = true;
 	ret = devm_add_action_or_reset(dev, bat_ext_unregister, c);
 	if (ret) return ret;
+	ret = usbc_init(c);
+	if (ret) return ret;
 	ret = typec_init(c);
 	if (ret) return ret;
 	ret = leds_init(c);
@@ -1818,8 +2862,9 @@ static int probe(struct platform_device *pdev)
 	}
 #endif
 	{
-		bool attached[2], pd[2];
+		struct tc_snap snap;
 		u8 led_chg = NC_LED_OFF, led_full = NC_LED_OFF, led_idle = NC_LED_OFF;
+		int p, count = dual_port ? 2 : 1;
 
 		mutex_lock(&c->lock);
 		if (c->irq[IC19])
@@ -1827,10 +2872,21 @@ static int probe(struct platform_device *pdev)
 		ret = ack_port(c, IC10, &detached);
 		if (!ret) awake_step(c, detached);
 		else { nc_stop(&c->core); c->core.fault = ret; c->core.state = NC_FAULT; }
-		typec_snapshot_locked(c, attached, pd);
+		if (c->usbc_enabled) {
+			for (p = 0; p < count; p++) {
+				u8 d[4] = {};
+				bool unattached = read_port(c->pd[p], 0x20, d, sizeof(d)) != 0 ||
+						  !(get_unaligned_le32(d) & NP545_USBC_STATE_ATTACHED);
+
+				usbc_arm_s2mm005(c, p, unattached);
+				usbc_reconcile_port_locked(c, p, NULL);
+			}
+			c->usbc_resync = false;
+		}
+		typec_snapshot_locked(c, &snap);
 		leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 		mutex_unlock(&c->lock);
-		typec_sync(c, attached, pd);
+		typec_sync(c, &snap);
 		leds_sync(c, led_chg, led_full, led_idle);
 	}
 #ifdef NP545_S2IDLE_MAINTENANCE
@@ -1886,7 +2942,18 @@ static void remove_driver(struct platform_device *pdev)
 	leds_cleanup(c);
 	typec_cleanup(c);
 }
-static void shutdown_driver(struct platform_device *pdev) { remove_driver(pdev); }
+static void shutdown_driver(struct platform_device *pdev)
+{
+	struct np545_charger *c = platform_get_drvdata(pdev);
+
+	/* __do_sys_reboot() already holds system_transition_mutex; quiesce
+	 * IRQs, worker, USB-C/OTG/DP, BQ25710, and LEDs without calling
+	 * s2idle_unregister_maintenance() or unregistering child devices.
+	 */
+	disable_input_irqs(c);
+	stop_action(c);
+	leds_quiesce(c);
+}
 static int suspend_driver(struct device *dev)
 {
 	struct np545_charger *c = dev_get_drvdata(dev);
@@ -1960,6 +3027,8 @@ static int resume_driver(struct device *dev)
 	ret = ack_port(c, c->port, &detached);
 	if (ret) { c->core.fault = ret; c->core.state = NC_FAULT; }
 	else if (!ret && detached) awake_step(c, true);
+	if (c->usbc_enabled)
+		c->usbc_resync = true;
 	c->suspended = false;
 	leds_snapshot_locked(c, &led_chg, &led_full, &led_idle);
 	mutex_unlock(&c->lock);

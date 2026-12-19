@@ -71,6 +71,16 @@ struct nc_link_failure {
 	u32 pd_state;
 	int expected_mv, observed_mv, ac_present, switches, battery_ma;
 };
+struct nc_stale_failure {
+	const char *check;
+	u64 stamp_ms;
+	int opt, exp_opt;
+	int voltage, exp_voltage;
+	int host, exp_host, dpm;
+	int target, exp_target;
+	u32 pd_pdo, exp_pdo;
+	int pd_mv, pd_ma, wanted_index, exp_wanted_index;
+};
 struct nc_ops {
 	int (*bq_read)(void *, u8); /* negative errno or a 16-bit value */
 	int (*bq_write)(void *, u8, u16);
@@ -90,10 +100,14 @@ struct nc_controller {
 	struct nc_pd pd;
 	struct nc_guard guard;
 	struct nc_link_failure link_failure;
+	struct nc_stale_failure stale_failure;
 	enum nc_state state;
 	int limit, start_limit, target, voltage, option_raw, input_raw, input_dpm_raw, fault, stop_error, failures, good;
 	int voltage_ceiling, last_pd_error;
 	u32 last_pd_state;
+	u8 ack_status[48];
+	u32 ack_state;
+	bool ack_valid;
 	bool verify_input_only; /* Bring-up: permit PD and path verification at zero pack current. */
 	bool owned, adopted, requested, positive, recovering, valid, ticked, sleeping, input_fault, inhibit;
 	u64 deadline, settle_until, last_write, last_tick, began, good_at, stamp, sleep_deadline;
@@ -112,8 +126,10 @@ const char *nc_state_name(enum nc_state state);
 int nc_pd_limit_ma(int mv, int ma);
 int nc_bq_input_raw(int ma);
 int nc_read_pd(struct nc_controller *c, struct nc_pd *pd);
+int nc_query_cp_switches(struct nc_controller *c, u8 *provider, u8 *consumer);
 int nc_query_switches(struct nc_controller *c);
 int nc_set_consumer(struct nc_controller *c, bool on);
+int nc_set_provider(struct nc_controller *c, bool on);
 int nc_ac_present(struct nc_controller *c);
 int nc_select_pd_port(struct nc_controller *c, u8 index);
 int nc_handoff_port(struct nc_controller *c);

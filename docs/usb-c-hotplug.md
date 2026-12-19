@@ -2,6 +2,8 @@
 
 本页按时间保留早期用户态轮询、清中断和 GPIO101 事件驱动试验（2026-11-09 曾进入当时的默认 Latest）。截至 2026-12-10，默认 **Latest (Samsung)** 已迁移至内核驱动 `np545_charger`（支持双 USB-C、自动 PDO 升级、睡眠维护、UPower 可写阈值与充电灯），文末记录的早期 5 V 启动限制也已由内核动态 PDO 升级取代。[当前内核充电与 Latest 晋升](kernel-charging.md)
 
+2026-12-17 在内置 UFS **Latest** 上进一步完成双口 USB-C 完整能力接入（QMP Combo PHY 正反插与 AltMode 切换、`PS5169` 高速 redriver、`SM5504` USB2 开关、5 V VBUS OTG 对外供电以及 `&mdss_dp0`/`&mdss_dp1` + `np545_dp_hpd.ko` DisplayPort AltMode 桥接），详见文末 [2026-12-17 双口 USB-C 正反插 Mux、5 V OTG 与 DisplayPort AltMode](#双口-usb-c-正反插-mux5v-otg-供电与-displayport-altmode2026-12-17)。
+
 Debian U 盘新增 **USB-C hotplug 12 V test (Samsung)**。使用已经验证的 IC10 充电口、一只 12 V / 3 A 充电器，集线器仅连接 U 盘和网络。带电开机后先读取原适配器的固定供电档位、BQ 的适配器输入状态和端口的受电开关。只有在本次启动观察到真实脱离状态及电池放电后，才对重新插入的电源执行恢复。
 
 ## 本机依据和控制范围
@@ -159,3 +161,57 @@ U 盘的三星默认项为 **Debian 13 - Latest (Samsung)**，使用已验证的
 后续蓝牙冷启动验收沿用同一 GPIO101 服务。原口已接电，但固件保持 5 V / 3 A，`boot_profile()` 因未等到 12 V 超时退出。电池 SBS 已含 Full 标志，请求电流和 BQ 目标电流均为 0，最终 sysfs 也报告 Full。满电停止充电符合读数，但没有证据证明满电一定导致固件选择 5 V。
 
 确认原适配器仍公布同一 12 V / 3 A 档位、输入通路有效后，通过已有 `Sink.select()` 选择该 PDO，再重启原服务，恢复了 GPIO101 的 `ready-for-detach` 和 `idle-wait`。前后充电目标保持 0，没有强制续充。本次恢复需要额外操作，当前启动策略仍未自动覆盖“满电且 5 V”的组合，也不能将原充电器/原端口的结果推广到其他组合。[完整观察与恢复记录](debian-bluetooth-reverse.md)
+
+## 双口 USB-C 正反插 Mux、5V OTG 供电与 DisplayPort AltMode（2026-12-17）
+
+2026-12-17 结合本机 DSDT（`EMEC`、`UCME`、`POR0`/`POR1`）与原厂 `EmuEC.sys` 逆向证据，在不重编内核 `Image`（保持 `Image-1e11af10…` / `/sys/kernel/notes` `31aae884…` 不变）的前提下，通过纯设备树增量补丁与树外模块为双 USB-C 口补齐了直连正反插 Mux、无源外设 5 V VBUS OTG 供电与 DisplayPort AltMode 链路。
+
+### 硬件拓扑与 DSDT 资源映射
+
+| 资源项 | Port 0（主口 `USB-C0` / `IC10`） | Port 1（副口 `USB-C1` / `IC19`） |
+| --- | --- | --- |
+| S2MM005 PDIC & IRQ | `a84000.i2c` (`i2c-4`) `@ 0x33`，`GPIO 101` | `c84000.i2c` (`i2c-7`) `@ 0x33`，`GPIO 119` |
+| SM5504 USB2 MUIC | `a84000.i2c` (`i2c-4`) `@ 0x14` | `c84000.i2c` (`i2c-7`) `@ 0x14` |
+| Parade `PS5169` Redriver | `c90000.i2c` (`i2c14` / `i2c-9`, `GPIO 47/48`) `@ 0x28` | `a8c000.i2c` (`i2c11` / `i2c-5`, `GPIO 94/95`) `@ 0x30` |
+| SC8180X QMP Combo PHY | `&usb_prim_qmpphy` (`88e8000.phy`) | `&usb_sec_qmpphy` (`88ed000.phy`) |
+| 5 V VBUS OTG 升压开关 | `GPIO 13` + S2MM005 `0x91` Provider 门控 | `GPIO 14` + S2MM005 `0x91` Provider 门控 |
+| DP AUX / SBU 外置开关 GPIO | `GPIO 58`（POL）、`GPIO 187`（EN） | `GPIO 27`、`GPIO 38`、`GPIO 134`、`GPIO 186` |
+| DisplayPort 控制器与 DRM 连接器 | `&mdss_dp0` (`ae90000`) → `card0-DP-1` | `&mdss_dp1` (`ae98000`) → `card0-DP-2` |
+
+- **TLMM 保留区间收窄**：原板级 DTB 将 `gpio-reserved-ranges` 设为 `<0 4 47 3>` 屏蔽了 `GPIO 47/48`，增量补丁收窄为 `<0 4 49 1>` 以释放 `i2c14` (`c90000.i2c`) 访问 Port 0 `PS5169 @ 0x28`。
+- **持久化 DRM HPD 桥接（`np545_dp_hpd.ko`）**：独立平台驱动绑定 `/np545-dp-hpd-bridge`（`bridge@0` / `bridge@1`，均带 `DRM_BRIDGE_OP_HPD | DRM_BRIDGE_OP_DETECT`），开机由 `/etc/modules-load.d/np545-dp-hpd.conf` 提前加载，避免热重载 `np545_charger.ko` 时解绑 `msm_dp` 导致 `card0-eDP-1` 阻塞。
+- **`np545_charger.ko` 双口 Type-C / OTG / DP VDM 引擎（`src/debian-battery/np545_typec_usbc.c`）**：
+  - 按 S2MM005 实时 CC 极性与数据/供电角色同步切换 QMP Combo PHY（`typec_switch_set` / `typec_mux_set`）、`PS5169` 寄存器（校验芯片 ID `0x69`/`0x87` 并写入 EQ 调校）及 `SM5504` USB2 开关；
+  - 检测到 `Attached.SRC`（无源 Type-C 外设直连）且对端无受电冲突时，启用 `GPIO 13`/`14` 5 V 升压并打开 S2MM005 `0x91` Provider 通路，与双口充电受电严格互斥，拔出/故障/休眠时立即关断；
+  - 对支持 DisplayPort AltMode（SVID `0xff01`）的设备依次执行 S2MM005 VDM Discover Identity / SVIDs / Modes、Enter Mode、DP Status Update 与 DP Configure（按能力自动选择 4-lane Pin C/E 或 2-lane DP + USB3 Pin D），并将 Attention HPD / HPD IRQ 转发至 `np545_dp_hpd_set()` / `np545_dp_hpd_irq()`。
+
+### 构建、离线回归与实机验收结果
+
+- **源码与增量补丁器**：[dts/sc8180xp-samsung-np545xla.dts](../dts/sc8180xp-samsung-np545xla.dts)、[src/patch-usbc-dp-dtb.py](../src/patch-usbc-dp-dtb.py)、[src/test-usbc-dp-dtb.py](../src/test-usbc-dp-dtb.py)、[src/debian-battery/np545_dp_hpd.c](../src/debian-battery/np545_dp_hpd.c)、[src/debian-battery/np545_typec_usbc.c](../src/debian-battery/np545_typec_usbc.c)、[src/debian-battery/np545_typec_usbc_test.c](../src/debian-battery/np545_typec_usbc_test.c)、[src/debian-battery/np545_charger_main.c](../src/debian-battery/np545_charger_main.c)。
+- **离线验证**：宿主机单测通过 `NC_CORE_PASS checks=3988`、`NP545_TYPEC_USBC_PASS checks=57` 与 `test-usbc-dp-dtb.py`（`dtc -s` 往返隔离校验通过）；远端打包机 `10.86.106.202` 以 `ARCH=arm64 W=1 KCFLAGS=-Werror` 零告警编译全部 5 个 `.ko` 模块，基于实机 `Image-1e11af10…` 的 5 套 ARM64 QEMU 回归（`qa-base`、`qa-dual`、`qa-dual-sleep`、`qa-coordinator` scenarios 0–15 以及 2026-12-19 新增的 `qa-usbc-shutdown`）全部通过。
+- **内置 UFS 实机部署与验证**（证据日志 `output/usbc-dp-20261217/live-verification.log`）：
+  - 产物：`ufs-a14ff57a6ae2c2a666785985271d588c8e0f23e5a1b13117e9f9de53116cd748.dtb`、`BOOTAA64.EFI`（`2d8cec29…`，同步写入 ESP `C6FE-5AA0` 的 `EFI/BOOT/BOOTAA64.EFI`、`EFI/debian/grubaa64.efi`、`EFI/Microsoft/Boot/bootmgfw.efi`）、`np545_dp_hpd.ko`（`9f350aff…`）、`np545_charger.ko`（2026-12-19 卸载/重启修复版 `a6566b8f9e3b92e1f3c6f4aba558ebb42a982ec867ee92a4d2d8a1463caa9f2f` / `note_sha256` `6ebc95ef…`）、`np545_battery.ko`（`afb3adf2…`，与既有版本比特一致）；旧 DTB `91c07398…` 保留为 `/boot/previous-ufs.dtb`（GRUB `--id ufs-previous` 可直接回退）。
+  - **DRM 与 HPD 桥**：`card0-eDP-1` 保持 `connected/enabled`，`ae90000` (`card0-DP-1`) 与 `ae98000` (`card0-DP-2`) 均成功绑定 `msm_dpu`，`np545-dp-hpd-bridge` 注册 2 路 HPD 桥（`dp0_hpd=disconnected enabled=1`、`dp1_hpd=disconnected enabled=1`）。
+  - **双口 Mux 与 I²C 器件**：`4-0014`/`7-0014` (`SM5504`) 与 `9-0028`/`5-0030` (`PS5169`，芯片 ID `0x69`/`0x87`) 零 I²C 报错初始化；`np545-charger` 报告 `USB-C mux/OTG/DP active (ports=2 hpd_bridge=1)`；实机在线读取 `usbc_status` 显示 `port0` 空闲安全态（`sm5504=0x00 ps5169=0x80 mux=safe`）、`port1` 15 V / 3 A 受电反插识别准确（`orient=reverse sm5504=0x24 ps5169=0xc0 mux=usb3`，`/sys/class/typec/port1/orientation=reverse`）。
+  - **有界 `s2idle` 与全子系统共存**：单周期 `s2idle` 睡眠维护（`single_cycle_test=Y`）完整通过（`prepare returned 0` → `sleep maintenance 1: full-wait ... error=0 stop=0` → `end resuming=1 cycles=1 ret=0` → `PM: suspend exit`），唤醒后 `usbc_status`、DRM、背光（`256/511`）、音频（`card 0 SamsungNP545XLA`）、摄像头（`np545xla-camera.service`）、Wi-Fi（`wlp1s0`）、蓝牙（`hci0 UP RUNNING`）与 UFS LUN 1–5 只读保护（`UFS_LUN_COUNT=6 RO_VIOLATIONS=0`）均无退化。
+
+### 诊断命令与已知边界
+
+```sh
+cat /sys/bus/platform/devices/np545-charger/usbc_status
+cat /sys/devices/platform/np545-dp-hpd-bridge/dp0_hpd /sys/devices/platform/np545-dp-hpd-bridge/dp1_hpd
+grep . /sys/class/typec/port{0,1}/{power_role,data_role,orientation,vconn_source}
+```
+
+- **已验证边界**：本轮实机验证了冷启加载、双口 `PS5169`/`SM5504`/QMP PHY 绑定、带电 PD 充电器反插方向切换、双路 `mdss_dp0`/`mdss_dp1` + HPD 桥注册及 `s2idle` 唤醒保持；**实体无源 Type-C 外设正反插 5 V OTG 枚举**与**实体 USB-C DisplayPort 外接显示器热插亮屏**尚待实际插入外设/显示器完成物理外设矩阵验收。
+- **独立 UFS 冷启下的副口主机 PHY 边界**：脱离 U 盘从内置 UFS 冷启且开机时 Port 1 未接 USB 启动设备时，固件不初始化 `USB30_SEC`，内置 `phy-qcom-qmp-combo` 仍存在既有的 `88ed000.phy: phy initialization timed-out`（`a800000.usb` `-110`，独立于本轮改动；已验证单纯补写 `GCC` `0x10064`/`0x10038` RCG2 分频器无法解除 SerDes PLL 锁定超时）。在保持不重编内核 `Image` 的前提下，Port 0（`usb_prim`，`Bus 003` 480M / `Bus 004` 10G）USB 主机、双口 PD/Type-C Mux/5 V OTG 与双路 DP 控制器均保持就绪。
+
+### 重启卡在 `Rebooting..` 根因修复与实机验收（2026-12-19）
+
+2026-12-19 排查并修复了两处位于 `src/debian-battery/np545_charger_main.c`、导致重启卡死在 `Rebooting..` 的卸载/关机缺陷（保持零 `Image`/DTB 重编，仅更新 `np545_charger.ko` `a6566b8f…`）：
+
+1. **普通重启 `modprobe -r np545_charger` 触发 UAF Oops 并死锁 `device_shutdown()`**：原实现将 `devm_add_action_or_reset(dev, stop_action, c)` 注册在 `usbc_init(c)` 之前；`remove_driver()` 调用 `stop_action(c)` 后，`devres_release_all()` 按 LIFO 顺序先释放 `tc_mux`/`tc_sw`/I²C dummy/GPIO，再二次执行 `stop_action(c)` → `usbc_quiesce(c)` → `typec_mux_set()` 触发 Use-After-Free Oops，`modprobe` 持 `board->dev.mutex` 异常死亡，随后 `systemd-shutdown` 在 `device_shutdown()` 永久阻塞。修复方式：将 `usbc_stop_action()` 在 `usbc_init()` 全部资源就绪后注册为最晚 devres action（保证 LIFO 最先静默硬件并清 `c->usbc_enabled`），以 `usbc_release_typec_handles()` 释放并置空 `tc_mux`/`tc_sw`/`tc_conn_np`，加固 `usbc_init()` 失败回滚，并通过 `c->stopped` 使 `stop_action()` 幂等。
+2. **强制 `reboot -f` 在 `shutdown_driver()` 自死锁 `system_transition_mutex`**：原 `shutdown_driver()` 直接调用 `remove_driver()`，而 `remove_driver()` 中的 `s2idle_unregister_maintenance()` 会获取非递归锁 `lock_system_sleep()`（`system_transition_mutex`），该锁已被 `__do_sys_reboot()` 持有，导致内核重启线程永久处于 `D` 状态。修复方式：`shutdown_driver()` 与 `remove_driver()` 解耦，仅执行 `disable_input_irqs(c)`、`stop_action(c)` 与 `leds_quiesce(c)`（熄灯并刷完 LED 工作队列，不调用 `s2idle_unregister_maintenance()` / `led_trigger_unregister()`）。
+3. **回归与实机验收**：
+   - 新增 ARM64 QEMU 套件 `qa-usbc-shutdown`（`src/test-kernel-charging-qemu.py --dual-port --usbc` + `np545_charge_sim.c usbc_sim=1` 模拟 190-pin GPIO、SM5504 与 fake Type-C switch/mux），在 `Image-1e11af10…` 上一次性覆盖热卸载 `rmmod np545_charger`、单周期 `s2idle` 与带载 `reboot -f`（确认 `Restarting system` 且零 `Oops`/`BUG:`/`WARNING:`），并与其余 4 套 QEMU 套件全部通过。
+   - 实机 `10.86.112.113:2223` 清除 `/dev/sda1` `np545_macos_once` 并部署 `np545_charger.ko`（`a6566b8f…` / `note_sha256` `6ebc95ef…`）后，连续通过实时 `systemctl restart np545-kernel-charge.service`（Boot A `a9cc6804…`）、正常 `systemctl reboot`（Boot A → Boot B `bad8e7a6…`，`journalctl -b -1 -k` 零 Oops/UAF）与带载强制 `reboot -f`（Boot B → Boot C `0bc7b798…`，~25 秒正常重启），且 UFS LUN 1–5 只读保护（`RO_VIOLATIONS=0`）及全子系统共存正常。

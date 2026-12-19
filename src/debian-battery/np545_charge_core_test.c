@@ -9,10 +9,11 @@
 static unsigned int checks;
 #define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr,"line %d: %s\n",__LINE__,#x); abort(); } } while (0)
 struct fake {
-	int regs[256], writes[256], line, sw, pd_mv, offer12, ack, selects, enters;
+	int regs[256], writes[256], line, sw, prov, pd_mv, offer12, ack, selects, enters;
 	int fail_reg, fail_write, sample_error, invalid_readback, lp, bad_state, stuck;
 	int pd_reads, nowrites_nonzero, target_before_fail, irq_reads, irq_fail_at;
 	bool no_pd, accept_pdo, custom_pd;
+	u8 status30[48];
 	u32 pdos[7];
 	int pdo_count, pd_index, pd_rdo_ma, selected_idx;
 	u64 now;
@@ -62,8 +63,9 @@ static int pr(void *ctx,u16 r,u8 *data,unsigned int n)
 			ma10=300;
 		}
 		data[0]=2;data[1]=0x10;put(data+4,idx<<28|ma10<<10|ma10);break;
-	case 0x14:data[1]=f->sw;break;
-	case 0x30:case 8:break;
+	case 0x14:data[0]=f->prov;data[1]=f->sw;break;
+	case 0x30:memcpy(data,f->status30,n < sizeof(f->status30) ? n : sizeof(f->status30));break;
+	case 8:break;
 	default:CHECK(0);
 	}
 	return 0;
@@ -76,8 +78,11 @@ static int pw(void *ctx,const u8 *data,unsigned int n)
 	else switch(data[3]) {
 	case 0x92:CHECK(n==4);break;
 	case 0x91:
-		CHECK(n==8 && data[4]==0 && data[6]==0 &&
-		      ((data[5]==1 && data[7]==2) || (data[5]==0 && data[7]==0)));
+		CHECK(n==8 && data[6]==0 &&
+		      ((data[4]==0 && data[5]==1 && data[7]==2) ||
+		       (data[4]==1 && data[5]==0 && data[7]==1) ||
+		       (data[4]==0 && data[5]==0 && data[7]==0)));
+		f->prov=data[4];
 		f->sw=data[5];
 		f->regs[0x20]=f->sw ? 0x8000 : 0;
 		break;
@@ -420,6 +425,10 @@ static void sleep_tests(void)
 		CHECK(nc_sleep_service(&c, i == 5) < 0);
 		CHECK(!c.sleeping && !c.target && f.regs[0x14] == 0);
 		CHECK(f.writes[0x14] == old + 1);
+		if (i == 4)
+			CHECK(!c.fault && c.state == NC_NEGOTIATING);
+		else if (i == 5)
+			CHECK(!c.fault && c.state == NC_WAIT_INPUT);
 	}
 	setup(&f, &c, 5000); CHECK(nc_sleep_prepare(&c) < 0); CHECK(!c.sleeping && !c.target);
 	/* Ordinary polling keeps its original short-gap recovery. */
@@ -840,12 +849,57 @@ static void p1_tests(void)
 	CHECK(!step(&f, &c, 0)); CHECK(c.target == NC_MAX_MA && c.option_raw == 0xe70c);
 	f.regs[0x12] = 0xe70e;
 	CHECK(step(&f, &c, 1000) == -ESTALE && !c.target && c.fault == -ESTALE);
+	CHECK(c.stale_failure.check && !strcmp(c.stale_failure.check, "bq-settings-drift"));
+	CHECK(c.stale_failure.opt == 0xe70e && c.stale_failure.exp_opt == 0xe70c);
 	setup(&f, &c, 12000);
 	f.regs[0x12] = 0xe70c;
 	CHECK(!nc_init(&c, &ops, &f));
 	CHECK(!step(&f, &c, 0));
 	f.regs[0x12] = 0xe70a;
 	CHECK(step(&f, &c, 1000) == -ESTALE && !c.target && c.fault == -ESTALE);
+	CHECK(c.stale_failure.check && !strcmp(c.stale_failure.check, "bq-opt-or-voltage"));
+	CHECK(c.stale_failure.opt == 0xe70a && c.stale_failure.exp_opt == 0xe70c);
+
+	/* Sleep PD contract change (multi-port GaN power reallocation):
+	 * must stop cleanly without latching -ESTALE, then re-adopt via nc_sleep_attach.
+	 */
+	setup(&f, &c, 12000);
+	f.custom_pd = true; f.pdo_count = 3; f.accept_pdo = true;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(9000, 3000);
+	f.pdos[2] = pdo_ma(12000, 3000);
+	f.pd_index = 3; f.pd_rdo_ma = 3000;
+	f.sample.flags = 0x00a0; f.sample.capacity = 100; f.sample.current_ma = 0;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_FULL && !c.target && c.input_raw == 0x3c00);
+	CHECK(!nc_sleep_prepare(&c)); CHECK(c.sleeping && c.state == NC_FULL);
+	/* Another device plugs into the same GaN charger: PDO[3] drops 3 A -> 2 A. */
+	f.pdos[2] = pdo_ma(12000, 2000); f.pd_rdo_ma = 2000;
+	f.now += NC_SLEEP_INTERVAL_MS; f.nowrites_nonzero = 1;
+	CHECK(nc_sleep_poll(&c) == -EAGAIN);
+	CHECK(!c.fault && !c.sleeping && !c.adopted && !c.target && c.state == NC_NEGOTIATING);
+	f.nowrites_nonzero = 0; wake_after = 0;
+	CHECK(!nc_sleep_attach(&c, true, pending_wake));
+	CHECK(c.sleeping && c.adopted && !c.fault && c.state == NC_FULL && !c.target && f.regs[0x14] == 0);
+	CHECK(c.input_raw == 0x2800 && f.regs[0x3f] == 0x2800);
+
+	/* Active sleep charging + multi-port PD drop 12V/3A -> 5V/3A (with 12V/2A available):
+	 * nc_sleep_poll hands off cleanly without fault, nc_sleep_attach steps back up to 12V/2A.
+	 */
+	setup(&f, &c, 12000);
+	f.custom_pd = true; f.pdo_count = 2; f.accept_pdo = true;
+	f.pdos[0] = pdo_ma(5000, 3000);
+	f.pdos[1] = pdo_ma(12000, 3000);
+	f.pd_index = 2; f.pd_rdo_ma = 3000;
+	CHECK(!step(&f, &c, 0)); CHECK(c.state == NC_CHARGING && c.target == NC_MAX_MA);
+	CHECK(!nc_sleep_prepare(&c)); CHECK(c.sleeping && c.target == NC_MAX_MA);
+	f.pdos[1] = pdo_ma(12000, 2000); f.pd_index = 1; f.pd_rdo_ma = 3000;
+	f.now += NC_SLEEP_INTERVAL_MS;
+	CHECK(nc_sleep_poll(&c) == -EAGAIN);
+	CHECK(!c.fault && !c.sleeping && !c.target && c.state == NC_NEGOTIATING);
+	wake_after = 0;
+	CHECK(!nc_sleep_attach(&c, true, pending_wake));
+	CHECK(c.sleeping && c.adopted && !c.fault && c.state == NC_CHARGING);
+	CHECK(c.pd.mv == 12000 && c.pd.ma == 2000 && c.input_raw == 0x2800 && c.target == NC_MAX_MA);
 
 	/* Custom start_limit: holds above start_limit (e.g. 60/80 holds at 70%), recharges at <= 60%. */
 	setup(&f, &c, 12000);
@@ -863,6 +917,56 @@ static void p1_tests(void)
 	CHECK(nc_effective_start(65, 75) == 60);
 	CHECK(nc_effective_start(80, 60) == 60);
 }
+static void usbc_provider_tests(void)
+{
+	struct fake f;
+	struct nc_controller c;
+	u8 prov = 0, cons = 0;
+	bool detach = false;
+
+	setup(&f, &c, 12000);
+	/* Consumer is ON by default in setup(): nc_query_cp_switches returns (0, 1). */
+	CHECK(!nc_query_cp_switches(&c, &prov, &cons));
+	CHECK(prov == 0 && cons == 1);
+	CHECK(nc_query_switches(&c) == 1);
+	/* Mutual exclusion: enabling Provider while Consumer is ON returns -EBUSY. */
+	CHECK(nc_set_provider(&c, true) == -EBUSY);
+	CHECK(f.prov == 0 && f.sw == 1);
+
+	/* Turn Consumer OFF, then turn Provider ON -> (1, 0). */
+	CHECK(!nc_set_consumer(&c, false));
+	CHECK(f.prov == 0 && f.sw == 0);
+	CHECK(!nc_set_provider(&c, true));
+	CHECK(f.prov == 1 && f.sw == 0);
+	CHECK(!nc_query_cp_switches(&c, &prov, &cons));
+	CHECK(prov == 1 && cons == 0);
+	/* Peer OTG port with Provider=1, Consumer=0 reports consumer=0 without -EPROTO. */
+	CHECK(nc_query_switches(&c) == 0);
+	/* Mutual exclusion: enabling Consumer while Provider is ON returns -EBUSY. */
+	CHECK(nc_set_consumer(&c, true) == -EBUSY);
+	CHECK(f.prov == 1 && f.sw == 0);
+
+	/* Turn Provider OFF -> (0, 0). */
+	CHECK(!nc_set_provider(&c, false));
+	CHECK(f.prov == 0 && f.sw == 0);
+
+	/* Corrupt hardware state (both provider=1 and consumer=1) fails with -EPROTO. */
+	f.prov = 1;
+	f.sw = 1;
+	CHECK(nc_query_cp_switches(&c, &prov, &cons) == -EPROTO);
+	CHECK(nc_query_switches(&c) == -EPROTO);
+
+	/* nc_ack() captures 48-byte 0x0030 status and 0x0020 state into controller. */
+	setup(&f, &c, 12000);
+	f.line = 0;
+	f.status30[0x14] = 0x1e;
+	f.status30[0x15] = 0x00;
+	f.status30[0x16] = 0x03;
+	CHECK(!nc_ack(&c, &detach));
+	CHECK(!detach && c.ack_valid);
+	CHECK(c.ack_state == 0x01000015U);
+	CHECK(c.ack_status[0x14] == 0x1e && c.ack_status[0x16] == 0x03);
+}
 #ifndef NC_SHARED_TEST
-int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); p1_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
+int main(void) { run_tests(); test_input_wait(); sleep_cable_tests(); sleep_tests(); profile_tests(); pd_dynamic_tests(); p1_tests(); usbc_provider_tests(); printf("NC_CORE_PASS checks=%u\n",checks);return 0; }
 #endif

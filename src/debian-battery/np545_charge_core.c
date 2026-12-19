@@ -112,6 +112,40 @@ static bool valid_input_raw(int raw)
 {
 	return raw >= 0x0900 && raw <= 0x4100 && !(raw & 0xff);
 }
+static int stale_bq(struct nc_controller *c, const char *check,
+		    int opt, int voltage, int host, int dpm, int target)
+{
+	if (!c->fault)
+		c->stale_failure = (struct nc_stale_failure) {
+			.check = check, .stamp_ms = c->ops->now(c->ctx),
+			.opt = opt, .exp_opt = c->option_raw,
+			.voltage = voltage, .exp_voltage = c->voltage,
+			.host = host, .exp_host = c->input_raw, .dpm = dpm,
+			.target = target, .exp_target = c->target,
+			.pd_pdo = c->pd.pdo, .exp_pdo = c->pd.pdo,
+			.pd_mv = c->pd.mv, .pd_ma = c->pd.ma,
+			.wanted_index = c->pd.wanted_index,
+			.exp_wanted_index = c->pd.wanted_index,
+		};
+	return -ESTALE;
+}
+static int stale_pd(struct nc_controller *c, const char *check, const struct nc_pd *pd)
+{
+	if (!c->fault)
+		c->stale_failure = (struct nc_stale_failure) {
+			.check = check, .stamp_ms = c->ops->now(c->ctx),
+			.opt = c->option_raw, .exp_opt = c->option_raw,
+			.voltage = c->voltage, .exp_voltage = c->voltage,
+			.host = c->input_raw, .exp_host = c->input_raw,
+			.dpm = c->input_dpm_raw,
+			.target = c->target, .exp_target = c->target,
+			.pd_pdo = pd ? pd->pdo : 0, .exp_pdo = c->pd.pdo,
+			.pd_mv = pd ? pd->mv : 0, .pd_ma = pd ? pd->ma : 0,
+			.wanted_index = pd ? pd->wanted_index : 0,
+			.exp_wanted_index = c->pd.wanted_index,
+		};
+	return -ESTALE;
+}
 static int settings(struct nc_controller *c, bool adopt)
 {
 	int opt, voltage, target, host, dpm;
@@ -121,14 +155,14 @@ static int settings(struct nc_controller *c, bool adopt)
 	TRY(opt); TRY(voltage); TRY(target); TRY(host); TRY(dpm);
 	if ((opt != 0xe70e && opt != 0xe70c) || (voltage != 8400 && voltage != NC_WARM_MV &&
 	    (voltage < NC_MIN_MAIN_MV || voltage > NC_PACK_MV || voltage % 8)))
-		return -ESTALE;
+		return stale_bq(c, "bq-opt-or-voltage", opt, voltage, host, dpm, target);
 	if (!valid_input_raw(host) || !valid_input_raw(dpm) || dpm > host)
-		return -ESTALE;
+		return stale_bq(c, "bq-input-limit", opt, voltage, host, dpm, target);
 	if (adopt) {
 		int max_ma = voltage == NC_LOWER_PROFILE_MV ? NC_MAX_8696_MA :
 			     voltage == 8400 ? 1024 : NC_MAX_MA;
 		if (target && (target > max_ma || target % 64))
-			return -ESTALE;
+			return stale_bq(c, "bq-adopt-target", opt, voltage, host, dpm, target);
 		/* Keep the firmware ceiling across our own voltage changes and detach.
 		 * An inherited derated setpoint cannot identify the higher profile.
 		 */
@@ -143,7 +177,7 @@ static int settings(struct nc_controller *c, bool adopt)
 		c->target = target;
 	} else if (opt != c->option_raw || voltage != c->voltage ||
 		   host != c->input_raw || target != c->target) {
-		return -ESTALE;
+		return stale_bq(c, "bq-settings-drift", opt, voltage, host, dpm, target);
 	} else {
 		c->input_dpm_raw = dpm;
 	}
@@ -294,14 +328,28 @@ static int same_pd(struct nc_controller *c, int mv)
 		pd.needs_select == c->pd.needs_select ? 0 :
 		link_failure(c, "contract-recheck", &pd, -1, -1);
 }
-static int switches(struct nc_controller *c)
+int nc_query_cp_switches(struct nc_controller *c, u8 *provider, u8 *consumer)
 {
 	const u8 cmd[] = {0, 0x10, 3, 0x92};
 	u8 result[4];
+
 	TRY(c->ops->pd_write(c->ctx, cmd, sizeof(cmd)));
 	c->ops->delay(c->ctx, 20);
 	TRY(c->ops->pd_read(c->ctx, 0x14, result, sizeof(result)));
-	return !result[0] && result[1] <= 1 ? result[1] : -EPROTO;
+	if (result[0] > 1 || result[1] > 1 || (result[0] && result[1]))
+		return -EPROTO;
+	if (provider)
+		*provider = result[0];
+	if (consumer)
+		*consumer = result[1];
+	return 0;
+}
+static int switches(struct nc_controller *c)
+{
+	u8 provider = 0, consumer = 0;
+
+	TRY(nc_query_cp_switches(c, &provider, &consumer));
+	return consumer;
 }
 int nc_query_switches(struct nc_controller *c)
 {
@@ -310,15 +358,34 @@ int nc_query_switches(struct nc_controller *c)
 int nc_set_consumer(struct nc_controller *c, bool on)
 {
 	const u8 cmd[] = {0, 0x10, 3, 0x91, 0, on ? 1 : 0, 0, on ? 2 : 0};
-	int sw;
+	u8 provider = 0, consumer = 0;
 
 	if (c->target)
 		return -EBUSY;
+	if (on) {
+		TRY(nc_query_cp_switches(c, &provider, &consumer));
+		if (provider)
+			return -EBUSY;
+	}
 	TRY(c->ops->pd_write(c->ctx, cmd, sizeof(cmd)));
 	c->ops->delay(c->ctx, 50);
-	sw = switches(c);
-	TRY(sw);
-	return sw == (on ? 1 : 0) ? 0 : -EIO;
+	TRY(nc_query_cp_switches(c, &provider, &consumer));
+	return !provider && consumer == (on ? 1 : 0) ? 0 : -EIO;
+}
+int nc_set_provider(struct nc_controller *c, bool on)
+{
+	const u8 cmd[] = {0, 0x10, 3, 0x91, on ? 1 : 0, 0, 0, on ? 1 : 0};
+	u8 provider = 0, consumer = 0;
+
+	if (on) {
+		TRY(nc_query_cp_switches(c, &provider, &consumer));
+		if (consumer)
+			return -EBUSY;
+	}
+	TRY(c->ops->pd_write(c->ctx, cmd, sizeof(cmd)));
+	c->ops->delay(c->ctx, 30);
+	TRY(nc_query_cp_switches(c, &provider, &consumer));
+	return !consumer && provider == (on ? 1 : 0) ? 0 : -EIO;
 }
 static int present(struct nc_controller *c)
 {
@@ -397,8 +464,13 @@ static int select_pd(struct nc_controller *c)
 		return -EBUSY;
 	TRY(c->ops->pd_write(c->ctx, select, sizeof(select)));
 	TRY(same_pd(c, c->pd.mv));
-	if (bq(c, 0x14) != 0)
-		return -ESTALE;
+	{
+		int actual = bq(c, 0x14);
+		if (actual != 0)
+			return stale_bq(c, "select-pd-nonzero-target",
+					c->option_raw, c->voltage, c->input_raw,
+					c->input_dpm_raw, actual);
+	}
 	return c->ops->pd_write(c->ctx, enter, sizeof(enter));
 }
 int nc_ack(struct nc_controller *c, bool *detached)
@@ -433,6 +505,9 @@ int nc_ack(struct nc_controller *c, bool *detached)
 	if (ret != 0)
 		return 0;
 	TRY(pd_word(c, 0x20, &end));
+	memcpy(c->ack_status, status, sizeof(status));
+	c->ack_state = end;
+	c->ack_valid = true;
 	*detached = !(state & (PD_BAD | 0x010000ff)) && !(end & (PD_BAD | 0x010000ff));
 	TRY(c->ops->pd_write(c->ctx, ack, sizeof(ack)));
 	for (i = 0; i < 30; i++) {
@@ -623,12 +698,19 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 	}
 	if (c->adopted && (pd.pdo != c->pd.pdo || pd.wanted_index != c->pd.wanted_index ||
 	    pd.mv != c->pd.mv || pd.ma != c->pd.ma || pd.needs_select)) {
-		if (c->sleeping)
-			return -ESTALE;
+		bool was_sleeping = c->sleeping;
 		TRY(nc_stop(c));
 		c->adopted = c->requested = c->valid = false;
 		c->deadline = c->last_write = 0;
 		c->pd = pd;
+		if (was_sleeping) {
+			/* Multi-port chargers can re-advertise Source_Capabilities
+			 * during sleep. Stop charging cleanly and hand off to
+			 * re-adoption without latching a fault or blinking red.
+			 */
+			c->state = NC_NEGOTIATING;
+			return 0;
+		}
 		if (pd.needs_select) {
 			c->deadline = now + 10000;
 			c->state = NC_NEGOTIATING;
@@ -640,7 +722,7 @@ static int tick(struct nc_controller *c, bool irq_detach, u64 max_gap, bool refr
 		return 0;
 	}
 	if (c->requested && (pd.pdo != c->pd.pdo || pd.wanted_index != c->pd.wanted_index))
-		return -ESTALE;
+		return stale_pd(c, "requested-pd-changed", &pd);
 	c->pd = pd;
 	if (!c->adopted) {
 		TRY(settings(c, true)); TRY(nc_stop(c));

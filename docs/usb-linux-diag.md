@@ -21,7 +21,7 @@
 
 ## 构建
 
-在 Debian ARM64 环境中，从仓库根目录运行。Apple Silicon Mac 可以使用 ARM64 Lima 虚拟机。将内核工作目录设在客体的 Linux 文件系统，将结果输出到共享工作区。构建时只传**公钥**，对应私钥留在稍后发起 SSH 的电脑上。公钥文件应只含一行 OpenSSH 公钥。
+在远端打包机 `liurunliang@10.86.106.202`（Debian 13 `trixie` `x86_64`，原本地 Apple Silicon Lima 虚拟机因本地磁盘空间不足已停用）的 Debian 13 `arm64` 容器 / chroot 环境（基于 `qemu-user-binfmt` / `qemu-aarch64-static`，满足脚本对 `Linux aarch64` / `arm64` 的架构校验），或原生 Debian ARM64 环境中，从仓库根目录运行。将内核工作目录设在远端 Linux 本地文件系统，构建完成后将产物同步回工作区 `output/`。构建时只传**公钥**，对应私钥留在稍后发起 SSH 的电脑上。公钥文件应只含一行 OpenSSH 公钥。
 
 ```sh
 src/build-diag.sh --public-key /path/to/login-key.pub \

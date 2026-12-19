@@ -6,12 +6,12 @@ export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath "$1") base=$(realpath "$2") image=$(realpath "$3") out=$(realpath -m "$4")
 mkdir -p "$out/stage"
-for file in np545_battery.c np545_battery.h np545_charge_core.h np545_charge_core.c np545_charge_policy.c np545_charger_main.c np545_charge_sim.c np545_sleep_pm_test.c; do
+for file in np545_battery.c np545_battery.h np545_charge_core.h np545_charge_core.c np545_charge_policy.c np545_typec_usbc.h np545_typec_usbc.c np545_charger_main.c np545_dp_hpd.h np545_dp_hpd.c np545_charge_sim.c np545_sleep_pm_test.c; do
     cp "$repo/src/debian-battery/$file" "$out/stage/"
 done
 cat > "$out/stage/Kbuild" <<'BUILD'
-obj-m := np545_battery.o np545_charger.o np545_charge_sim.o np545_sleep_pm_test.o
-np545_charger-y := np545_charger_main.o np545_charge_core.o np545_charge_policy.o
+obj-m := np545_battery.o np545_charger.o np545_dp_hpd.o np545_charge_sim.o np545_sleep_pm_test.o
+np545_charger-y := np545_charger_main.o np545_charge_core.o np545_charge_policy.o np545_typec_usbc.o
 ccflags-y := -DNP545_S2IDLE_MAINTENANCE
 BUILD
 sha256sum "$base"/{Makefile,Module.symvers,vmlinux.symvers,arch/arm64/boot/Image} "$image/obj"/{Makefile,Module.symvers,vmlinux.symvers,arch/arm64/boot/Image} > "$out/kernel-before.sha256"
